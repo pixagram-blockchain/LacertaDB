@@ -1,7 +1,7 @@
 /**
- * LacertaDB V0.14.0 - Production Library
+ * LacertaDB V0.15.0 - Production Library
  * @module LacertaDB
- * @version 0.14.0
+ * @version 0.15.0
  * @license MIT
  * @author Pixagram SA
  */
@@ -13,8 +13,15 @@
 // ========================
 
 if (typeof window !== 'undefined' && !window.requestIdleCallback) {
-    window.requestIdleCallback = function(callback) {
-        return setTimeout(callback, 0);
+    // The fallback must hand the callback a deadline object — TTLCache and
+    // other idle workers call deadline.timeRemaining() on it.
+    window.requestIdleCallback = function(callback, options) {
+        const start = Date.now();
+        const delay = options && typeof options.timeout === 'number' ? Math.min(options.timeout, 50) : 1;
+        return setTimeout(() => callback({
+            didTimeout: false,
+            timeRemaining: () => Math.max(0, 50 - (Date.now() - start))
+        }), delay);
     };
     window.cancelIdleCallback = clearTimeout;
 }
@@ -49,6 +56,148 @@ const TURBO_SERIAL_DEFAULTS = {
 };
 
 // ========================
+// Internal helpers
+// ========================
+
+/**
+ * Return a Uint8Array that owns exactly its bytes. A view onto a larger
+ * (pooled) ArrayBuffer would drag the whole buffer through IDB's structured
+ * clone on every write.
+ * @param {Uint8Array} u8
+ * @returns {Uint8Array}
+ */
+function _ownBytes(u8) {
+    if (u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength) return u8;
+    return u8.slice();
+}
+
+/**
+ * Decode the body of a __meta record. Records written since 0.15 store raw
+ * bytes under `bytes`; older records store base64 text under `data`
+ * (metadata) or `docs` (QuickStore). Returns null when the record is absent
+ * or carries no body.
+ * @param {object|null} record
+ * @param {TurboBase64} base64
+ * @returns {Uint8Array|null}
+ */
+function _metaBytes(record, base64) {
+    if (!record) return null;
+    if (record.bytes instanceof Uint8Array) return record.bytes;
+    if (record.bytes instanceof ArrayBuffer) return new Uint8Array(record.bytes);
+    const legacy = typeof record.data === 'string' ? record.data
+        : typeof record.docs === 'string' ? record.docs : null;
+    return legacy ? base64.decode(legacy) : null;
+}
+
+/** localStorage accessors that tolerate environments without it (workers, tests). */
+function _lsGet(key) {
+    try { return typeof localStorage !== 'undefined' ? localStorage.getItem(key) : null; } catch (e) { return null; }
+}
+function _lsSet(key, value) {
+    try { if (typeof localStorage !== 'undefined') localStorage.setItem(key, value); return true; } catch (e) { return false; }
+}
+function _lsRemove(key) {
+    try { if (typeof localStorage !== 'undefined') localStorage.removeItem(key); } catch (e) { /* ignore */ }
+}
+
+/** Dispatch a window CustomEvent when running in a browser; a no-op elsewhere. */
+function _emit(name, detail) {
+    try {
+        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+            window.dispatchEvent(new CustomEvent(name, { detail }));
+        }
+    } catch (e) { /* never let telemetry break a database operation */ }
+}
+
+/**
+ * Schedule `fn` on an idle callback when available, else on a timeout.
+ * Returns a cancel function so callers don't have to remember which API
+ * produced the handle.
+ * @param {Function} fn
+ * @param {number} [fallbackMs]
+ * @returns {Function} cancel
+ */
+function _idle(fn, fallbackMs = 200) {
+    if (typeof window !== 'undefined' && window.requestIdleCallback) {
+        const id = window.requestIdleCallback(fn, { timeout: Math.max(fallbackMs, 1000) });
+        return () => window.cancelIdleCallback(id);
+    }
+    const id = setTimeout(fn, fallbackMs);
+    return () => clearTimeout(id);
+}
+
+/** True for objects created by {} / Object.create(null) — not arrays, dates, regexps, typed arrays, maps or sets. */
+function _isPlainObject(v) {
+    if (v === null || typeof v !== 'object') return false;
+    const proto = Object.getPrototypeOf(v);
+    return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Structural equality with the semantics a query engine needs: NaN equals
+ * NaN, Dates compare by time, RegExps by source+flags, typed arrays by
+ * content, plain objects by key set (order-insensitive), arrays by position.
+ */
+function _deepEqual(a, b) {
+    if (a === b) return true;
+    if (typeof a === 'number' && typeof b === 'number') return a !== a && b !== b; // NaN
+    if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false;
+    if (a instanceof Date || b instanceof Date) {
+        return a instanceof Date && b instanceof Date && a.getTime() === b.getTime();
+    }
+    if (a instanceof RegExp || b instanceof RegExp) {
+        return a instanceof RegExp && b instanceof RegExp && a.source === b.source && a.flags === b.flags;
+    }
+    if (Array.isArray(a) || Array.isArray(b)) {
+        if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i++) if (!_deepEqual(a[i], b[i])) return false;
+        return true;
+    }
+    if (ArrayBuffer.isView(a) || ArrayBuffer.isView(b)) {
+        if (!ArrayBuffer.isView(a) || !ArrayBuffer.isView(b) || a.constructor !== b.constructor || a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+        return true;
+    }
+    if (a instanceof Map || b instanceof Map) {
+        if (!(a instanceof Map) || !(b instanceof Map) || a.size !== b.size) return false;
+        for (const [k, v] of a) if (!b.has(k) || !_deepEqual(v, b.get(k))) return false;
+        return true;
+    }
+    if (a instanceof Set || b instanceof Set) {
+        if (!(a instanceof Set) || !(b instanceof Set) || a.size !== b.size) return false;
+        for (const v of a) {
+            let found = b.has(v);
+            if (!found && typeof v === 'object') for (const w of b) if (_deepEqual(v, w)) { found = true; break; }
+            if (!found) return false;
+        }
+        return true;
+    }
+    const ka = Object.keys(a), kb = Object.keys(b);
+    if (ka.length !== kb.length) return false;
+    for (let i = 0; i < ka.length; i++) {
+        const k = ka[i];
+        if (!Object.prototype.hasOwnProperty.call(b, k) || !_deepEqual(a[k], b[k])) return false;
+    }
+    return true;
+}
+
+/** Great-circle distance in METERS between two {lat, lng} points. */
+function _haversineMeters(a, b) {
+    const R = 6371000;
+    const toRad = d => d * (Math.PI / 180);
+    const dLat = toRad(b.lat - a.lat);
+    const dLng = toRad(b.lng - a.lng);
+    const h = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+        Math.cos(toRad(a.lat)) * Math.cos(toRad(b.lat)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+    return R * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
+}
+
+const _isGeoPoint = v => v !== null && typeof v === 'object' && typeof v.lat === 'number' && typeof v.lng === 'number';
+
+/** Keys the library manages itself; they never live inside a document's data. */
+const _RESERVED_DOC_KEYS = ['_id', '_created', '_modified', '_permanent', '_attachments', '_encrypted', '_compressed'];
+
+// ========================
 // Quick Store (Optimized)
 // ========================
 
@@ -56,9 +205,13 @@ const TURBO_SERIAL_DEFAULTS = {
  * Optimized QuickStore.
  * All documents live in an in-memory Map for O(1) reads (no serialization overhead).
  * IndexedDB is the persistence backend (non-blocking, no 5MB limit).
- * Persistence triggers:
- *   - Async hydration from IDB on startup (via hydrateFromIDB)
- *   - Debounced writes (add/update/delete schedule an async persist to IDB)
+ * Persistence:
+ *   - Hydration happens once, from the __meta record Database.init() reads in
+ *     the same transaction as the other metadata (hydrate()).
+ *   - add/update/delete schedule a debounced persist of the whole store as one
+ *     raw-byte blob. The dirty flag is only cleared once IDB reports the
+ *     transaction complete; a failed write is retried on the next schedule.
+ *   - flush() forces the pending write and resolves when it has landed.
  */
 class QuickStore {
     constructor(dbName, serializer, base64, idb = null) {
@@ -72,21 +225,18 @@ class QuickStore {
         this._docs = new Map();
         this._hydrated = false;
 
-        // Dirty tracking: set of docIds that need IDB persistence
-        this._dirtyDocs = new Set();
-        this._dirtyIndex = false;
-        this._saveTimer = null;
+        // Persistence state
+        this._dirty = false;
+        this._cancelSave = null;
+        this._persisting = null;      // in-flight write promise
+        this._lastError = null;
+        this._retryDelay = 1000;
+        this._corruptRecord = null;   // unreadable record found at hydration; quarantined before the first overwrite
+        this._legacyKeys = null;      // localStorage keys to delete once the migrated data is safely in IDB
     }
 
     destroy() {
-        if (this._saveTimer) {
-            if (typeof window !== 'undefined' && window.cancelIdleCallback) {
-                window.cancelIdleCallback(this._saveTimer);
-            } else {
-                clearTimeout(this._saveTimer);
-            }
-            this._saveTimer = null;
-        }
+        this._cancelTimer();
     }
 
     /**
@@ -99,118 +249,168 @@ class QuickStore {
         this._idb = idb;
     }
 
-    /** Hydrate all quickstore docs from IDB on startup */
-    async hydrateFromIDB() {
+    /**
+     * Hydrate from an already-read __meta record (or null when none exists).
+     * Throws nothing: an unreadable record is quarantined under a separate
+     * key by the next persist instead of being overwritten.
+     * @param {object|null} record
+     */
+    hydrate(record) {
         if (this._hydrated) return;
 
-        if (this._idb && this._idb.objectStoreNames.contains('__meta')) {
+        const bytes = _metaBytes(record, this._base64);
+        if (bytes) {
             try {
-                const stored = await Database._readMeta(this._idb, this._metaKey);
-                if (stored && stored.docs) {
-                    const decoded = this._base64.decode(stored.docs);
-                    const entries = this._serializer.deserialize(decoded);
-                    if (Array.isArray(entries)) {
-                        for (const [docId, data] of entries) {
-                            this._docs.set(docId, data);
-                        }
+                const entries = this._serializer.deserialize(bytes);
+                if (Array.isArray(entries)) {
+                    for (const [docId, data] of entries) {
+                        this._docs.set(docId, data);
                     }
                 }
             } catch (e) {
-                console.warn('QuickStore IDB hydration failed, trying localStorage fallback.', e);
-                this._hydrateFromLocalStorage();
+                console.warn('QuickStore data is unreadable; starting empty and quarantining the stored blob.', e);
+                this._corruptRecord = record;
             }
-        } else {
+        } else if (!record) {
+            // Nothing in IDB yet — pick up legacy localStorage data, if any
             this._hydrateFromLocalStorage();
         }
         this._hydrated = true;
     }
 
-    /** Legacy localStorage hydration (migration fallback) */
+    /** Hydrate all quickstore docs from IDB (reads the record itself). */
+    async hydrateFromIDB() {
+        if (this._hydrated) return;
+        const record = this._idb ? await Database._readMeta(this._idb, this._metaKey) : null;
+        this.hydrate(record);
+    }
+
+    /** Legacy localStorage hydration (migration). Keys are removed only after the IDB write succeeds. */
     _hydrateFromLocalStorage() {
         const keyPrefix = `lacertadb_${this._dbName}_quickstore_`;
         const indexKey = `${keyPrefix}index`;
-        const indexStr = localStorage.getItem(indexKey);
-        if (indexStr) {
-            try {
-                const decoded = this._base64.decode(indexStr);
-                const list = this._serializer.deserialize(decoded);
-                for (const docId of list) {
-                    const key = `${keyPrefix}data_${docId}`;
-                    const stored = localStorage.getItem(key);
-                    if (stored) {
-                        try {
-                            const decodedDoc = this._base64.decode(stored);
-                            this._docs.set(docId, this._serializer.deserialize(decodedDoc));
-                        } catch (e) { /* skip corrupted */ }
-                    }
+        const indexStr = _lsGet(indexKey);
+        if (!indexStr) return;
+        try {
+            const decoded = this._base64.decode(indexStr);
+            const list = this._serializer.deserialize(decoded);
+            const keys = [indexKey];
+            for (const docId of list) {
+                const key = `${keyPrefix}data_${docId}`;
+                const stored = _lsGet(key);
+                keys.push(key);
+                if (stored) {
+                    try {
+                        const decodedDoc = this._base64.decode(stored);
+                        this._docs.set(docId, this._serializer.deserialize(decodedDoc));
+                    } catch (e) { /* skip corrupted */ }
                 }
-                // Clean up localStorage after successful migration
-                this._dirtyIndex = true;
-                for (const docId of this._docs.keys()) this._dirtyDocs.add(docId);
-                this._persistDirty();
-                // Remove old localStorage keys
-                localStorage.removeItem(indexKey);
-                for (const docId of this._docs.keys()) {
-                    localStorage.removeItem(`${keyPrefix}data_${docId}`);
-                }
-            } catch (e) {
-                console.warn('QuickStore localStorage hydration failed.', e);
             }
+            if (this._docs.size > 0) {
+                this._legacyKeys = keys;
+                this._dirty = true;
+                this._scheduleSave();
+            } else {
+                keys.forEach(_lsRemove);
+            }
+        } catch (e) {
+            console.warn('QuickStore localStorage hydration failed.', e);
         }
     }
 
     _ensureHydrated() {
-        // In the new architecture, hydration is async via hydrateFromIDB()
-        // This is kept for backward compat with sync callers
         if (!this._hydrated) {
-            this._hydrated = true; // prevent infinite recursion
+            // Writing before hydration would overwrite the persisted store with
+            // a partial one on the next persist. Fail loudly instead.
+            throw new LacertaDBError('QuickStore is not hydrated yet', 'QUICKSTORE_NOT_HYDRATED');
         }
     }
 
-    /** Schedule debounced persistence of dirty entries */
-    _scheduleSave() {
-        if (this._saveTimer) return;
+    _cancelTimer() {
+        if (this._cancelSave) {
+            this._cancelSave();
+            this._cancelSave = null;
+        }
+    }
 
-        const save = () => {
-            this._saveTimer = null;
+    /** Schedule debounced persistence */
+    _scheduleSave(delay) {
+        if (this._cancelSave) return;
+        this._cancelSave = _idle(() => {
+            this._cancelSave = null;
             this._persistDirty();
-        };
-
-        if (typeof window !== 'undefined' && window.requestIdleCallback) {
-            this._saveTimer = window.requestIdleCallback(save);
-        } else {
-            this._saveTimer = setTimeout(save, 200);
-        }
+        }, delay === undefined ? 200 : delay);
     }
 
-    /** Persist all quickstore data to IDB as a single blob */
+    /**
+     * Persist the whole store as one blob. Returns the write promise. The
+     * dirty flag is only cleared on success; on failure the store stays dirty
+     * and a retry is scheduled.
+     * @returns {Promise<void>}
+     */
     _persistDirty() {
-        if (this._dirtyDocs.size === 0 && !this._dirtyIndex) return;
+        if (this._persisting) return this._persisting;
+        if (!this._dirty) return Promise.resolve();
+        if (!this._idb || !this._idb.objectStoreNames.contains('__meta')) return Promise.resolve();
 
-        this._dirtyDocs.clear();
-        this._dirtyIndex = false;
-
-        if (!this._idb || !this._idb.objectStoreNames.contains('__meta')) return;
-
+        let bytes;
         try {
-            const entries = Array.from(this._docs.entries());
-            const serialized = this._serializer.serialize(entries);
-            const encoded = this._base64.encode(serialized);
-
-            Database._writeMeta(this._idb, this._metaKey, { docs: encoded }).catch(e => {
-                console.error('QuickStore IDB save failed:', e);
-            });
+            bytes = _ownBytes(this._serializer.serialize(Array.from(this._docs.entries())));
         } catch (e) {
+            this._lastError = e;
             console.error('QuickStore serialization failed:', e);
+            return Promise.resolve();
+        }
+
+        const idb = this._idb;
+        const legacyKeys = this._legacyKeys;
+        this._dirty = false;
+
+        this._persisting = (async () => {
+            if (this._corruptRecord) {
+                const quarantine = { ...this._corruptRecord, _id: `${this._metaKey}_corrupt_${Date.now()}` };
+                await Database._writeMeta(idb, quarantine._id, quarantine);
+                this._corruptRecord = null;
+            }
+            await Database._writeMeta(idb, this._metaKey, { bytes });
+            if (legacyKeys) {
+                legacyKeys.forEach(_lsRemove);
+                if (this._legacyKeys === legacyKeys) this._legacyKeys = null;
+            }
+            this._lastError = null;
+        })().then(() => {
+            this._persisting = null;
+            if (this._dirty) this._scheduleSave();
+        }, e => {
+            this._persisting = null;
+            this._lastError = e;
+            this._dirty = true;
+            console.error('QuickStore IDB save failed; will retry.', e);
+            this._scheduleSave(this._retryDelay);
+        });
+        return this._persisting;
+    }
+
+    /**
+     * Force any pending persistence to complete.
+     * @returns {Promise<void>} rejects if the data could not be written
+     */
+    async flush() {
+        this._cancelTimer();
+        for (let attempt = 0; attempt < 3; attempt++) {
+            if (this._persisting) await this._persisting;
+            if (!this._dirty) return;
+            await this._persistDirty();
+        }
+        if (this._dirty) {
+            throw new LacertaDBError('QuickStore flush failed', 'QUICKSTORE_FLUSH_FAILED', this._lastError);
         }
     }
 
     add(docId, data) {
         this._ensureHydrated();
-        const isNew = !this._docs.has(docId);
         this._docs.set(docId, data);
-        this._dirtyDocs.add(docId);
-        if (isNew) this._dirtyIndex = true;
+        this._dirty = true;
         this._scheduleSave();
         return true;
     }
@@ -229,8 +429,7 @@ class QuickStore {
         this._ensureHydrated();
         if (this._docs.has(docId)) {
             this._docs.delete(docId);
-            this._dirtyDocs.add(docId);
-            this._dirtyIndex = true;
+            this._dirty = true;
             this._scheduleSave();
         }
     }
@@ -250,27 +449,30 @@ class QuickStore {
         return allDocs.filter(doc => queryEngine.evaluate(doc, filter));
     }
 
+    /**
+     * Drop every document, in memory and in IDB.
+     * @returns {Promise<void>}
+     */
     clear() {
-        this._ensureHydrated();
         this._docs.clear();
-        this._dirtyDocs.clear();
-        this._dirtyIndex = false;
-        if (this._saveTimer) {
-            if (typeof window !== 'undefined' && window.cancelIdleCallback) {
-                window.cancelIdleCallback(this._saveTimer);
-            } else {
-                clearTimeout(this._saveTimer);
-            }
-            this._saveTimer = null;
-        }
-        // Clear from IDB
-        if (this._idb && this._idb.objectStoreNames.contains('__meta')) {
-            Database._writeMeta(this._idb, this._metaKey, { docs: null }).catch(() => {});
-        }
+        this._dirty = false;
+        this._corruptRecord = null;
+        this._cancelTimer();
+
         // Clean up any legacy localStorage keys
         const keyPrefix = `lacertadb_${this._dbName}_quickstore_`;
-        const indexKey = `${keyPrefix}index`;
-        try { localStorage.removeItem(indexKey); } catch(e) {}
+        _lsRemove(`${keyPrefix}index`);
+        if (this._legacyKeys) {
+            this._legacyKeys.forEach(_lsRemove);
+            this._legacyKeys = null;
+        }
+
+        if (this._idb && this._idb.objectStoreNames.contains('__meta')) {
+            return Database._deleteMeta(this._idb, this._metaKey).catch(e => {
+                console.warn('QuickStore clear: IDB delete failed', e);
+            });
+        }
+        return Promise.resolve();
     }
 
     get size() {
@@ -614,21 +816,36 @@ class TTLCache {
         return this._cache.size;
     }
 
-    /** Chunked sweep via requestIdleCallback: process entries until idle deadline expires */
+    /** Chunked sweep on idle time: process entries until the idle deadline expires */
     _scheduleSweep() {
-        if (typeof globalThis === 'undefined') return;
+        const schedule = (fn) => {
+            if (typeof requestIdleCallback === 'function') {
+                this._sweepTimer = requestIdleCallback(fn, { timeout: this._ttl });
+                this._sweepIsIdle = true;
+            } else {
+                this._sweepTimer = setTimeout(() => fn(null), this._ttl);
+                this._sweepIsIdle = false;
+            }
+        };
 
         const sweepChunk = (deadline) => {
+            this._sweepTimer = null;
             if (this._cache.size === 0) {
-                this._sweepTimer = requestIdleCallback(sweepChunk, { timeout: this._ttl });
+                schedule(sweepChunk);
                 return;
             }
+
+            // A missing or non-standard deadline (setTimeout fallback) sweeps a bounded chunk.
+            let budget = 500;
+            const hasTime = deadline && typeof deadline.timeRemaining === 'function'
+                ? () => deadline.timeRemaining() > 0
+                : () => budget-- > 0;
 
             const now = Date.now();
             const iter = this._cache.entries();
             let item = iter.next();
 
-            while (!item.done && deadline.timeRemaining() > 0) {
+            while (!item.done && hasTime()) {
                 const [key, entry] = item.value;
                 if (now - entry.ts > this._ttl) {
                     this._cache.delete(key);
@@ -636,15 +853,15 @@ class TTLCache {
                 item = iter.next();
             }
 
-            this._sweepTimer = requestIdleCallback(sweepChunk, { timeout: this._ttl });
+            schedule(sweepChunk);
         };
 
-        this._sweepTimer = requestIdleCallback(sweepChunk, { timeout: this._ttl });
+        schedule(sweepChunk);
     }
 
     destroy() {
         if (this._sweepTimer) {
-            if (typeof cancelIdleCallback !== 'undefined') {
+            if (this._sweepIsIdle && typeof cancelIdleCallback === 'function') {
                 cancelIdleCallback(this._sweepTimer);
             } else {
                 clearTimeout(this._sweepTimer);
@@ -726,23 +943,33 @@ class BrowserCompressionUtility {
     // Magic header to distinguish compressed data.
     // 0x01 = Compressed (Deflate), 0x00 = Raw
 
-    async compress(input) {
+    /**
+     * Payloads smaller than this are stored raw: a DecompressionStream
+     * pipeline per document costs far more than it saves, and deflate usually
+     * grows tiny inputs.
+     */
+    static get MIN_COMPRESS_BYTES() { return 256; }
+
+    async compress(input, minSize = BrowserCompressionUtility.MIN_COMPRESS_BYTES) {
         if (!(input instanceof Uint8Array)) {
             throw new TypeError('Input must be Uint8Array');
+        }
+        if (input.byteLength < minSize) {
+            return this.compressSync(input); // raw marker, same wire format
         }
         try {
             const stream = new Response(input).body.pipeThrough(new CompressionStream('deflate'));
             const compressed = await new Response(stream).arrayBuffer();
+            if (compressed.byteLength >= input.byteLength) {
+                return this.compressSync(input); // deflate didn't help — store raw
+            }
             const result = new Uint8Array(compressed.byteLength + 1);
             result[0] = 0x01; // Compressed marker
             result.set(new Uint8Array(compressed), 1);
             return result;
         } catch (error) {
             // Fallback to raw if compression not supported
-            const result = new Uint8Array(input.byteLength + 1);
-            result[0] = 0x00; // Raw marker
-            result.set(input, 1);
-            return result;
+            return this.compressSync(input);
         }
     }
 
@@ -763,9 +990,7 @@ class BrowserCompressionUtility {
                 const buf = await new Response(stream).arrayBuffer();
                 return new Uint8Array(buf);
             } catch (e) {
-                console.error('Decompression failed', e);
-                // Return original on failure as a failsafe
-                return input;
+                throw new LacertaDBError('Decompression failed', 'DECOMPRESS_FAILED', e);
             }
         } else {
             // Legacy support (no marker)
@@ -919,14 +1144,21 @@ class SecureDatabaseEncryption {
 
     async initialize(pin, existingMetadata = null) {
         if (this._initialized) {
-            throw new Error('Database encryption already initialized');
+            throw new LacertaDBError('Database encryption already initialized', 'ENCRYPTION_ALREADY_INITIALIZED');
         }
 
         const enc = new TextEncoder();
         const pinBytes = enc.encode(pin);
 
         if (existingMetadata) {
-            // Load existing
+            // Load existing. The KDF parameters that produced the stored wrapped
+            // key win over the constructor config — otherwise changing a default
+            // would lock every existing database out.
+            if (existingMetadata.iterations) this._iterations = existingMetadata.iterations;
+            if (existingMetadata.hashAlgorithm) this._hashAlgorithm = existingMetadata.hashAlgorithm;
+            if (existingMetadata.keyLength) this._keyLength = existingMetadata.keyLength;
+            if (existingMetadata.saltLength) this._saltLength = existingMetadata.saltLength;
+            this._wrappedKeyBlob = existingMetadata.wrappedKey; // needed by changePin()/exportMetadata()
             this._salt = this._base64.decode(existingMetadata.salt);
             const kek = await this._deriveKEK(pinBytes, this._salt);
 
@@ -941,7 +1173,7 @@ class SecureDatabaseEncryption {
                 );
                 await this._importMasterKeys(rawKeysBuffer);
             } catch (e) {
-                throw new Error('Invalid PIN or corrupted key data');
+                throw new LacertaDBError('Invalid PIN or corrupted key data', 'INVALID_PIN');
             }
         } else {
             // New Database
@@ -1011,7 +1243,7 @@ class SecureDatabaseEncryption {
 
     async changePin(oldPin, newPin) {
         if (!this._initialized) {
-            throw new Error('Database encryption not initialized');
+            throw new LacertaDBError('Database encryption not initialized', 'ENCRYPTION_NOT_INITIALIZED');
         }
 
         // Verify old PIN by attempting to unwrap current master key
@@ -1022,7 +1254,7 @@ class SecureDatabaseEncryption {
         try {
             await crypto.subtle.decrypt({ name: 'AES-GCM', iv: currentIv }, oldKek, currentEncMK);
         } catch (e) {
-            throw new Error('Invalid old PIN');
+            throw new LacertaDBError('Invalid old PIN', 'INVALID_PIN');
         }
 
         // Derive new KEK
@@ -1051,7 +1283,7 @@ class SecureDatabaseEncryption {
 
     async encrypt(data) {
         if (!this._initialized) {
-            throw new Error('Database encryption not initialized');
+            throw new LacertaDBError('Database encryption not initialized', 'ENCRYPTION_NOT_INITIALIZED');
         }
 
         let dataBytes;
@@ -1092,7 +1324,7 @@ class SecureDatabaseEncryption {
 
     async decrypt(encryptedPackage) {
         if (!this._initialized) {
-            throw new Error('Database encryption not initialized');
+            throw new LacertaDBError('Database encryption not initialized', 'ENCRYPTION_NOT_INITIALIZED');
         }
 
         if (!(encryptedPackage instanceof Uint8Array)) {
@@ -1115,7 +1347,7 @@ class SecureDatabaseEncryption {
         );
 
         if (!isValid) {
-            throw new Error('HMAC verification failed - data may be tampered');
+            throw new LacertaDBError('HMAC verification failed - data may be tampered', 'HMAC_VERIFICATION_FAILED');
         }
 
         const decryptedData = await crypto.subtle.decrypt(
@@ -1129,7 +1361,7 @@ class SecureDatabaseEncryption {
 
     async encryptPrivateKey(privateKey, additionalAuth = '') {
         if (!this._initialized) {
-            throw new Error('Database encryption not initialized');
+            throw new LacertaDBError('Database encryption not initialized', 'ENCRYPTION_NOT_INITIALIZED');
         }
 
         const encoder = new TextEncoder();
@@ -1172,7 +1404,7 @@ class SecureDatabaseEncryption {
 
     async decryptPrivateKey(encryptedKeyString, additionalAuth = '') {
         if (!this._initialized) {
-            throw new Error('Database encryption not initialized');
+            throw new LacertaDBError('Database encryption not initialized', 'ENCRYPTION_NOT_INITIALIZED');
         }
 
         const encryptedPackage = this._base64.decode(encryptedKeyString);
@@ -1187,7 +1419,7 @@ class SecureDatabaseEncryption {
         const expectedAuth = encoder.encode(additionalAuth);
 
         if (!this._arrayEquals(authData, expectedAuth)) {
-            throw new Error('Additional authentication data mismatch');
+            throw new LacertaDBError('Additional authentication data mismatch', 'AAD_MISMATCH');
         }
 
         const decryptedKey = await crypto.subtle.decrypt(
@@ -1292,13 +1524,16 @@ class QuadTree {
     }
 
     remove(id) {
+        const before = this.points.length;
         this.points = this.points.filter(p => p.data !== id);
+        let removed = this.points.length !== before;
         if (this.divided) {
-            this.northwest.remove(id);
-            this.northeast.remove(id);
-            this.southwest.remove(id);
-            this.southeast.remove(id);
+            removed = this.northwest.remove(id) || removed;
+            removed = this.northeast.remove(id) || removed;
+            removed = this.southwest.remove(id) || removed;
+            removed = this.southeast.remove(id) || removed;
         }
+        return removed;
     }
 
     /**
@@ -1368,24 +1603,48 @@ class QuadTree {
  * @param {*} b
  * @returns {number} -1 if a<b, 0 if a===b, 1 if a>b
  */
+function _btreeTypeRank(v) {
+    if (v === undefined) return 0;
+    if (v === null) return 1;
+    switch (typeof v) {
+        case 'boolean': return 2;
+        case 'number': case 'bigint': return 3;
+        case 'string': return 4;
+        case 'object': return v instanceof Date ? 5 : 6;
+        default: return 7; // symbol, function
+    }
+}
+
 function _btreeCmp(a, b) {
     // Identical references (covers same-value primitives and same object)
     if (a === b) return 0;
 
-    const ta = typeof a;
-    const tb = typeof b;
+    const ra = _btreeTypeRank(a);
+    const rb = _btreeTypeRank(b);
+    if (ra !== rb) return ra < rb ? -1 : 1;
 
-    // Same type — fast path (99% of real usage)
-    if (ta === tb) {
-        if (ta === 'number') return a < b ? -1 : 1;
-        if (ta === 'string') return a < b ? -1 : (a > b ? 1 : 0);
-        // Fallback: coerce to string for other types
-        const sa = String(a), sb = String(b);
-        return sa < sb ? -1 : (sa > sb ? 1 : 0);
+    switch (ra) {
+        case 3: { // numbers and bigints, numerically; NaN sorts first and equals itself
+            const na = a !== a, nb = b !== b;
+            if (na || nb) return na && nb ? 0 : (na ? -1 : 1);
+            return a < b ? -1 : (a > b ? 1 : 0);
+        }
+        case 4:
+            return a < b ? -1 : (a > b ? 1 : 0);
+        case 5: { // Dates: chronological
+            const ta = a.getTime(), tb = b.getTime();
+            if (ta !== ta || tb !== tb) return ta !== ta ? (tb !== tb ? 0 : -1) : 1;
+            return ta < tb ? -1 : (ta > tb ? 1 : 0);
+        }
+        case 2:
+            return a === false ? -1 : 1;
+        case 0: case 1:
+            return 0;
+        default: { // objects/arrays: stable but arbitrary (by string form)
+            const sa = String(a), sb = String(b);
+            return sa < sb ? -1 : (sa > sb ? 1 : 0);
+        }
     }
-
-    // Different types — sort by type name for a stable total order
-    return ta < tb ? -1 : 1;
 }
 
 class BTreeNode {
@@ -1817,8 +2076,8 @@ class BTreeIndex {
     }
 
     insert(key, value) {
-        // Reject keys that break comparison semantics
-        if (key === undefined || key === null || (typeof key === 'number' && isNaN(key))) return;
+        // null/undefined are "no value" and are never indexed (queries on null scan)
+        if (key === undefined || key === null) return;
 
         // Check for exact duplicate (key, value) to keep _size accurate
         if (this._root) {
@@ -1966,7 +2225,7 @@ class BTreeIndex {
         const maxKeys = 2 * order - 1;
 
         // Filter out null/undefined keys and count total values for _size
-        const clean = [];
+        let clean = [];
         let totalSize = 0;
         for (let i = 0; i < entries.length; i++) {
             if (entries[i][0] !== undefined && entries[i][0] !== null) {
@@ -1976,6 +2235,30 @@ class BTreeIndex {
         }
 
         if (clean.length === 0) return tree;
+
+        // The loader trusts the order of its input. Entries persisted under an
+        // older comparator (or a damaged blob) may violate it: detect that in
+        // one linear pass and sort + merge duplicates instead of building an
+        // unsearchable tree.
+        let sorted = true;
+        for (let i = 1; i < clean.length; i++) {
+            if (_btreeCmp(clean[i - 1][0], clean[i][0]) >= 0) { sorted = false; break; }
+        }
+        if (!sorted) {
+            clean.sort((x, y) => _btreeCmp(x[0], y[0]));
+            const merged = [];
+            for (const entry of clean) {
+                const last = merged[merged.length - 1];
+                if (last && _btreeCmp(last[0], entry[0]) === 0) {
+                    last[1] = Array.from(new Set([...last[1], ...entry[1]]));
+                } else {
+                    merged.push([entry[0], Array.from(entry[1])]);
+                }
+            }
+            clean = merged;
+            totalSize = 0;
+            for (const entry of clean) totalSize += entry[1].length;
+        }
 
         // ---------------------------------------------------------------
         // Step 1: Build leaf nodes AND pre-extract inter-leaf separators.
@@ -2029,33 +2312,35 @@ class BTreeIndex {
         // separators. Children are never mutated, so no subtrees are lost.
         // ---------------------------------------------------------------
         let level = leaves;
-        let seps = separators;
+        let seps = separators; // seps[j] separates level[j] and level[j + 1]
 
         while (level.length > 1) {
+            // Spread the children evenly over ceil(c / (maxKeys + 1)) parents.
+            // Greedy filling (7 separators per parent, remainder to the last)
+            // produced a key-less parent whenever c ≡ 1 (mod 8).
+            const c = level.length;
+            const numParents = Math.ceil(c / (maxKeys + 1));
+            const base = Math.floor(c / numParents);
+            const extra = c % numParents;
             const parents = [];
             const nextSeps = [];
-            let ci = 0; // child index into level
-            let si = 0; // separator index into seps
+            let ci = 0;
 
-            while (ci < level.length) {
+            for (let k = 0; k < numParents; k++) {
+                const count = base + (k < extra ? 1 : 0); // children of this parent (2..maxKeys+1)
                 const parent = new BTreeNode(order, false);
-                parent.children[0] = level[ci++];
-
-                // Attach children with their pre-extracted separators
-                while (parent.n < maxKeys && si < seps.length && ci < level.length) {
-                    const [sepKey, sepValues] = seps[si++];
-                    parent.keys[parent.n] = sepKey;
-                    parent.values[parent.n] = new Set(sepValues);
-                    parent.children[parent.n + 1] = level[ci++];
+                parent.children[0] = level[ci];
+                for (let j = 1; j < count; j++) {
+                    const [sepKey, sepValues] = seps[ci + j - 1];
+                    parent.keys[j - 1] = sepKey;
+                    parent.values[j - 1] = new Set(sepValues);
+                    parent.children[j] = level[ci + j];
                     parent.n++;
                 }
-
+                ci += count;
                 parents.push(parent);
-
-                // Extract separator between this parent and the next
-                if (ci < level.length && si < seps.length) {
-                    nextSeps.push(seps[si++]);
-                }
+                // The separator between this parent's last child and the next parent's first
+                if (k < numParents - 1) nextSeps.push(seps[ci - 1]);
             }
 
             level = parents;
@@ -2150,19 +2435,25 @@ class TextIndex {
     }
 
     _tokenize(text) {
+        if (typeof text !== 'string') text = text == null ? '' : String(text);
+        const lower = text.toLowerCase();
+        let tokens;
         if (this._segmenter) {
-            const segments = this._segmenter.segment(text.toLowerCase());
-            const tokens = [];
-            for (const seg of segments) {
+            tokens = [];
+            for (const seg of this._segmenter.segment(lower)) {
                 if (seg.isWordLike) tokens.push(seg.segment);
             }
-            return tokens.filter(t => t.length > 1);
         } else {
-            return text.toLowerCase()
-                .replace(/[^\w\s]/g, ' ')
-                .split(/\s+/)
-                .filter(token => token.length > 1);
+            // Unicode-aware fallback (the old \w-based split dropped every non-ASCII word)
+            tokens = lower.match(/[\p{L}\p{N}_]+/gu) || [];
         }
+        // Single ASCII letters/digits are noise; a single CJK character is a word.
+        return tokens.filter(t => t.length > 1 || t.charCodeAt(0) > 0x7f);
+    }
+
+    /** Tokenize with the same rules the index uses (so $search scans agree with the index). */
+    static tokenize(text) {
+        return _sharedTextTokenizer._tokenize(text);
     }
 
     get size() {
@@ -2227,6 +2518,8 @@ class TextIndex {
     }
 }
 
+const _sharedTextTokenizer = new TextIndex();
+
 // ========================
 // Geo Index (QuadTree)
 // ========================
@@ -2243,6 +2536,7 @@ class GeoIndex {
         if (!coords || typeof coords.lat !== 'number' || typeof coords.lng !== 'number') {
             return;
         }
+        if (this._pointLookup.has(docId)) this.removePoint(docId); // idempotent re-add
         this._tree.insert({x: coords.lng, y: coords.lat, data: docId});
         this._pointLookup.set(docId, { x: coords.lng, y: coords.lat });
         this._size++;
@@ -2250,15 +2544,17 @@ class GeoIndex {
 
     removePoint(docId) {
         const coords = this._pointLookup.get(docId);
+        let removed;
         if (coords) {
             // Targeted removal: navigate to the correct quad and remove there
-            this._tree.removeAt(coords.x, coords.y, docId);
+            removed = this._tree.removeAt(coords.x, coords.y, docId) || this._tree.remove(docId);
             this._pointLookup.delete(docId);
         } else {
             // Fallback: full-tree scan (shouldn't happen if data is consistent)
-            this._tree.remove(docId);
+            removed = this._tree.remove(docId);
         }
-        if (this._size > 0) this._size--;
+        if (removed && this._size > 0) this._size--;
+        return removed;
     }
 
     updatePoint(docId, newCoords) {
@@ -2266,28 +2562,33 @@ class GeoIndex {
         this.addPoint(newCoords, docId);
     }
 
+    /**
+     * Document ids within `maxDistance` METERS of `center`, nearest first.
+     * @param {{lat: number, lng: number}} center
+     * @param {number} maxDistance meters
+     * @returns {Array<string>}
+     */
     findNear(center, maxDistance) {
-        const rangeDeg = maxDistance / 111;
-        const range = {
-            x: center.lng, y: center.lat,
-            w: rangeDeg, h: rangeDeg
-        };
+        if (!_isGeoPoint(center) || !(maxDistance >= 0)) return [];
+
+        // Bounding box in degrees: 1° of latitude ≈ 111.32 km everywhere, but a
+        // degree of longitude shrinks with cos(latitude). Pad by 2% so the
+        // box (and the fast reject below) never excludes a true hit.
+        const latDeg = maxDistance === Infinity ? 180 : (maxDistance / 111320) * 1.02;
+        const cosLat = Math.max(Math.cos(center.lat * Math.PI / 180), 1e-6);
+        const lngDeg = Math.min(latDeg / cosLat, 360);
+        const range = { x: center.lng, y: center.lat, w: lngDeg, h: latDeg };
 
         const candidates = this._tree.query(range);
         const results = [];
-
-        // Pre-filter: squared Euclidean distance in degrees (cheap rejection)
-        // 1 degree ≈ 111 km, so maxDistance/111 gives approx degree threshold
-        const threshDeg = rangeDeg;
-        const threshSq = threshDeg * threshDeg;
+        const threshSq = latDeg * latDeg;
 
         for (const p of candidates) {
-            const dx = p.x - center.lng;
+            const dx = (p.x - center.lng) * cosLat; // scale longitude to "latitude degrees"
             const dy = p.y - center.lat;
-            // Fast reject: if squared distance in degrees exceeds threshold, skip Haversine
-            if (dx * dx + dy * dy > threshSq) continue;
+            if (dx * dx + dy * dy > threshSq) continue; // cheap rejection before the trig
 
-            const distance = this._haversine(center, {lat: p.y, lng: p.x});
+            const distance = _haversineMeters(center, { lat: p.y, lng: p.x });
             if (distance <= maxDistance) {
                 results.push({ docId: p.data, distance });
             }
@@ -2309,17 +2610,9 @@ class GeoIndex {
         return candidates.map(p => p.data);
     }
 
+    /** Distance in meters (was kilometers before 0.15). */
     _haversine(coord1, coord2) {
-        const R = 6371; // Earth's radius in km
-        const dLat = this._toRad(coord2.lat - coord1.lat);
-        const dLng = this._toRad(coord2.lng - coord1.lng);
-
-        const a = Math.sin(dLat/2) * Math.sin(dLat/2) +
-            Math.cos(this._toRad(coord1.lat)) * Math.cos(this._toRad(coord2.lat)) *
-            Math.sin(dLng/2) * Math.sin(dLng/2);
-
-        const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
-        return R * c;
+        return _haversineMeters(coord1, coord2);
     }
 
     _toRad(deg) {
@@ -2410,25 +2703,26 @@ class GeoIndex {
 }
 
 // ========================
-// Index Manager (Cursor Optimized)
-// ========================
-
-// ========================
 // Hash Index (O(1) Lookup)
 // ========================
 
 class HashIndex {
     constructor() {
         this._map = new Map(); // value → Set<docId>
+        this._count = 0;
     }
 
     insert(value, docId) {
+        if (value === undefined || value === null) return;
         let bucket = this._map.get(value);
         if (!bucket) {
             bucket = new Set();
             this._map.set(value, bucket);
         }
-        bucket.add(docId);
+        if (!bucket.has(docId)) {
+            bucket.add(docId);
+            this._count++;
+        }
     }
 
     find(value) {
@@ -2438,8 +2732,8 @@ class HashIndex {
 
     remove(value, docId) {
         const bucket = this._map.get(value);
-        if (bucket) {
-            bucket.delete(docId);
+        if (bucket && bucket.delete(docId)) {
+            this._count--;
             if (bucket.size === 0) this._map.delete(value);
         }
     }
@@ -2450,12 +2744,11 @@ class HashIndex {
 
     clear() {
         this._map.clear();
+        this._count = 0;
     }
 
     get size() {
-        let count = 0;
-        for (const bucket of this._map.values()) count += bucket.size;
-        return count;
+        return this._count;
     }
 
     /**
@@ -2479,7 +2772,10 @@ class HashIndex {
         const idx = new HashIndex();
         if (!Array.isArray(entries)) return idx;
         for (const [value, docIds] of entries) {
-            idx._map.set(value, new Set(docIds));
+            if (value === undefined || value === null) continue;
+            const bucket = new Set(docIds);
+            idx._map.set(value, bucket);
+            idx._count += bucket.size;
         }
         return idx;
     }
@@ -2504,40 +2800,167 @@ class HashIndex {
 }
 
 // ========================
-// Index Manager (Cursor Optimized)
+// Index Manager (Background restore)
 // ========================
 
+/**
+ * Index lifecycle:
+ *
+ *   definitions ──▶ restore from __meta blob ──▶ ready
+ *                └─▶ (missing / stale / unreadable) ──▶ rebuild by scanning ──▶ ready
+ *
+ * Neither path blocks Collection.init(). While an index is 'restoring' or
+ * 'rebuilding', writes that touch it are buffered and replayed before it is
+ * marked ready, so the structure never misses a change. Queries can use an
+ * index that is 'ready'; one that is 'restoring' is awaited (fast: a decode);
+ * one that is 'rebuilding' is skipped in favour of a scan.
+ *
+ * Persistence: each index is stored as ONE record in the __meta store whose
+ * `_blob` is a TurboSerial-encoded Uint8Array — a single memcpy for IDB's
+ * structured clone instead of a clone of every nested array. Records written
+ * by older versions (nested arrays in the documents store under
+ * `__lacerta_idx_<name>`) are still read, migrated on first persist, and
+ * deleted afterwards.
+ */
 class IndexManager {
     constructor(collection) {
         this._collection = collection;
         this._serializer = collection.database._serializer;
         this._base64 = collection.database._base64;
-        this._indexes = new Map();
-        this._indexData = new Map();
-        this._indexQueue = [];
-        this._processing = false;
+        this._indexes = new Map();       // name → definition
+        this._indexData = new Map();     // name → structure (present once ready)
+        this._state = new Map();         // name → 'restoring' | 'rebuilding' | 'ready' | 'failed'
+        this._ready = new Map();         // name → { promise, resolve }
+        this._pendingWrites = new Map(); // name → [{ docId, oldValue, newValue }] while not ready
+        this._background = new Set();    // in-flight restore/rebuild promises
+        this._legacyToDelete = new Set();// legacy documents-store records to delete after migration
 
         // Debounced persistence — coalesce many writes into one IDB save
         this._dirtyIndexes = new Set();
         this._persistTimer = null;
         this._persistDelay = 2000; // ms — save at most every 2s
+        this._persisting = null;
     }
 
     get indexes() {
         return this._indexes;
     }
 
-    /** Reserved _id prefix for persisted index entries in the documents store */
+    /** Legacy reserved _id prefix: index blobs used to live in the documents store */
     static get IDX_PREFIX() { return '__lacerta_idx_'; }
 
+    /** __meta key prefix under which this collection's index blobs live */
+    static blobPrefix(dbName, collName) {
+        return `idx\u0000${dbName}\u0000${collName}\u0000`;
+    }
+
+    /** [lower, upper] key range covering every index blob of a collection */
+    static blobRange(dbName, collName) {
+        const prefix = IndexManager.blobPrefix(dbName, collName);
+        return [prefix, prefix + '\uffff'];
+    }
+
+    get _dbName() { return this._collection.database.name; }
+    get _collName() { return this._collection.name; }
+    _metaKey() { return `idxmeta_${this._dbName}_${this._collName}`; }
+    _blobKey(indexName) { return `${IndexManager.blobPrefix(this._dbName, this._collName)}${indexName}`; }
+    _legacyKey(indexName) { return `${IndexManager.IDX_PREFIX}${indexName}`; }
+
+    // ---- State ----
+
+    /** @returns {'restoring'|'rebuilding'|'ready'|'failed'|null} */
+    state(indexName) {
+        return this._state.get(indexName) || null;
+    }
+
+    isReady(indexName) {
+        return this._state.get(indexName) === 'ready';
+    }
+
+    /** Resolves once the index is ready (or has failed). */
+    whenReady(indexName) {
+        const entry = this._ready.get(indexName);
+        return entry ? entry.promise : Promise.resolve();
+    }
+
+    /** Resolves once every defined index has settled. */
+    ready() {
+        return Promise.all(Array.from(this._ready.values(), e => e.promise));
+    }
+
+    _setState(indexName, state, error = null) {
+        this._state.set(indexName, state);
+        if (state === 'failed' && error) this._lastError = error;
+        if (state === 'restoring' || state === 'rebuilding') {
+            const existing = this._ready.get(indexName);
+            if (!existing || existing.settled) {
+                const entry = { settled: false };
+                entry.promise = new Promise(resolve => { entry.resolve = resolve; });
+                this._ready.set(indexName, entry);
+            }
+            if (!this._pendingWrites.has(indexName)) this._pendingWrites.set(indexName, []);
+        } else {
+            const entry = this._ready.get(indexName);
+            if (entry && !entry.settled) {
+                entry.settled = true;
+                entry.resolve(state);
+            }
+        }
+    }
+
+    _track(promise) {
+        this._background.add(promise);
+        promise.finally(() => this._background.delete(promise)).catch(() => {});
+        return promise;
+    }
+
+    // ---- Definitions ----
+
+    /**
+     * Define and build an index. Waits for the build to finish.
+     * @param {string} fieldPath
+     * @param {object} [options]
+     * @returns {Promise<string>} index name
+     */
     async createIndex(fieldPath, options = {}) {
+        const indexName = this._define(fieldPath, options);
+        await this._saveIndexMetadata();
+        try {
+            await this._rebuild(indexName);
+        } catch (e) {
+            this._indexes.delete(indexName);
+            this._state.delete(indexName);
+            this._pendingWrites.delete(indexName);
+            this._saveIndexMetadata().catch(() => {});
+            throw e;
+        }
+        return indexName;
+    }
+
+    /**
+     * Define an index and build it in the background. Returns as soon as the
+     * definition is persisted; use whenReady(name) to wait for the build.
+     * @param {string} fieldPath
+     * @param {object} [options]
+     * @returns {Promise<string>} index name
+     */
+    async defineIndex(fieldPath, options = {}) {
+        const indexName = this._define(fieldPath, options);
+        await this._saveIndexMetadata();
+        this._track(this._rebuild(indexName).catch(e => {
+            console.warn(`[IndexManager] Background build of '${indexName}' failed:`, e.message);
+        }));
+        return indexName;
+    }
+
+    _define(fieldPath, options) {
         const indexName = options.name || fieldPath;
 
         if (this._indexes.has(indexName)) {
-            throw new Error(`Index '${indexName}' already exists`);
+            throw new LacertaDBError(`Index '${indexName}' already exists`, 'INDEX_EXISTS');
         }
 
-        const index = {
+        this._indexes.set(indexName, {
             fieldPath,
             unique: options.unique || false,
             sparse: options.sparse || false,
@@ -2545,33 +2968,57 @@ class IndexManager {
             hashed: options.hashed || false,
             collation: options.collation || null,
             createdAt: Date.now()
-        };
-
-        this._indexes.set(indexName, index);
-
-        await this.rebuildIndex(indexName);
-
-        this._saveIndexMetadata();
-
+        });
         return indexName;
     }
 
     /**
      * Full rebuild: scan all documents from IDB, extract field values, build index.
      * This is the SLOW path — only used on first-ever index creation or when
-     * persisted index data is missing/corrupt.
+     * persisted index data is missing/corrupt. Writes that arrive during the
+     * scan are buffered and replayed before the index is marked ready.
      */
-    async rebuildIndex(indexName) {
+    rebuildIndex(indexName) {
+        return this._rebuild(indexName);
+    }
+
+    /** Rebuild every defined index (used after clear()). */
+    async rebuildAll() {
+        for (const indexName of this._indexes.keys()) {
+            await this._rebuild(indexName);
+        }
+    }
+
+    async _rebuild(indexName) {
         const index = this._indexes.get(indexName);
         if (!index) {
-            throw new Error(`Index '${indexName}' not found`);
+            throw new LacertaDBError(`Index '${indexName}' not found`, 'INDEX_NOT_FOUND');
         }
 
+        this._setState(indexName, 'rebuilding');
+        this._indexData.delete(indexName);
         const indexData = this._createIndexStructure(index.type);
-        this._indexData.set(indexName, indexData);
 
+        try {
+            await this._scanInto(index, indexData, indexName);
+        } catch (e) {
+            this._pendingWrites.delete(indexName);
+            this._setState(indexName, 'failed', e);
+            throw e;
+        }
+
+        this._replayPending(indexName, index, indexData);
+        this._indexData.set(indexName, indexData);
+        this._setState(indexName, 'ready');
+
+        // Persist immediately after a full rebuild so next load is fast
+        await this._persistIndex(indexName);
+    }
+
+    async _scanInto(index, indexData, indexName) {
         let lastKey = null;
         const batchSize = 200;
+        const encryption = this._collection.database.encryption;
 
         while (true) {
             const batch = await this._collection._indexedDB.getBatch(
@@ -2582,30 +3029,31 @@ class IndexManager {
             );
 
             if (batch.length === 0) break;
+            lastKey = batch[batch.length - 1]._id;
 
-            for (const docData of batch) {
-                // Skip persisted index entries
+            // Unpack the whole batch concurrently — decrypt/decompress are async
+            // and independent, so awaiting them one by one only adds latency.
+            const docs = await Promise.all(batch.map(async docData => {
                 if (typeof docData._id === 'string' && docData._id.startsWith(IndexManager.IDX_PREFIX)) {
-                    lastKey = docData._id;
-                    continue;
+                    return null; // legacy persisted index entry
                 }
-                lastKey = docData._id;
-                let doc = docData;
+                if (!docData.packedData) return docData;
+                const d = new Document(docData, {
+                    compressed: docData._compressed,
+                    encrypted: docData._encrypted
+                }, this._serializer);
+                try {
+                    await d.unpack(encryption);
+                } catch (e) {
+                    // A single unreadable document must not abort the rebuild.
+                    console.warn(`[IndexManager] Skipping '${docData._id}' during rebuild of '${indexName}':`, e.message);
+                    return null;
+                }
+                return d.objectOutput();
+            }));
 
-                if (docData.packedData) {
-                    const d = new Document(docData, {
-                        compressed: docData._compressed,
-                        encrypted: docData._encrypted
-                    }, this._serializer);
-                    try {
-                        await d.unpack(this._collection.database.encryption);
-                    } catch (e) {
-                        // A single unreadable document must not abort the rebuild.
-                        console.warn(`[IndexManager] Skipping '${docData._id}' during rebuild of '${indexName}':`, e.message);
-                        continue;
-                    }
-                    doc = d.objectOutput();
-                }
+            for (const doc of docs) {
+                if (!doc) continue;
 
                 let value = this._getFieldValue(doc, index.fieldPath);
 
@@ -2613,117 +3061,200 @@ class IndexManager {
                     continue;
                 }
 
-                if (index.unique && indexData.has && indexData.has(value)) {
-                    continue;
+                if (index.hashed) {
+                    value = await this._hashKeys(value);
                 }
 
-                if (index.hashed && index.type === 'btree') {
-                    value = await this._hashVal(value);
+                if (index.unique && IndexManager._isKeyedType(index.type)) {
+                    for (const key of IndexManager._expandKeys(value)) {
+                        const holders = indexData.find(key);
+                        if (holders.length > 0 && holders[0] !== doc._id) {
+                            throw new LacertaDBError(
+                                `Unique index '${indexName}' cannot be built: value ${IndexManager._describeKey(key)} appears in more than one document`,
+                                'UNIQUE_CONSTRAINT_VIOLATION'
+                            );
+                        }
+                    }
                 }
 
                 this._addToIndex(indexData, value, doc._id, index.type);
             }
-        }
 
-        // Persist immediately after a full rebuild so next load is fast
-        await this._persistIndex(indexName);
+            if (batch.length < batchSize) break;
+        }
     }
 
+    // ---- Restore ----
+
     /**
-     * FAST PATH: Restore an index from persisted entries stored in IDB.
-     * Returns true if successful, false if persisted data is missing/corrupt.
-     *
-     * Supported types: btree, text, geo, hash
-     *
-     * @param {string} indexName
-     * @returns {Promise<boolean>}
+     * Load index definitions and start restoring their data in the background.
+     * @param {{ definitions: object|null, blobs: Array<object> }|null} [preloaded]
+     *        records read by Collection.init() in a single __meta transaction.
+     *        When omitted, they are read here.
      */
-    async _restoreIndex(indexName) {
-        const index = this._indexes.get(indexName);
-        if (!index) return false;
+    async loadIndexMetadata(preloaded = null) {
+        const idb = this._collection._db;
+        let defRecord = null;
+        let blobs = [];
 
+        if (preloaded) {
+            defRecord = preloaded.definitions || null;
+            blobs = preloaded.blobs || [];
+        } else if (idb && idb.objectStoreNames.contains('__meta')) {
+            const [def, range] = await Database._metaRead(idb, [
+                { key: this._metaKey() },
+                { range: IndexManager.blobRange(this._dbName, this._collName) }
+            ]);
+            defRecord = def;
+            blobs = range || [];
+        }
+
+        let bytes = _metaBytes(defRecord, this._base64);
+        let legacyLsKey = null;
+
+        // Fallback: localStorage (for migration)
+        if (!bytes) {
+            const lsKey = `lacertadb_${this._dbName}_${this._collName}_indexes`;
+            const lsStored = _lsGet(lsKey);
+            if (lsStored) {
+                try {
+                    bytes = this._base64.decode(lsStored);
+                    legacyLsKey = lsKey;
+                } catch (e) { /* ignore corrupt legacy data */ }
+            }
+        }
+
+        if (!bytes) return;
+
+        let metadata;
         try {
-            const docId = `${IndexManager.IDX_PREFIX}${indexName}`;
-            const stored = await this._collection._indexedDB.get(
-                this._collection._db, this._collection._storeName, docId
-            );
+            metadata = this._serializer.deserialize(bytes);
+        } catch (error) {
+            console.error('Failed to load index metadata:', error);
+            return;
+        }
+        if (!metadata || !Array.isArray(metadata.indexes)) return;
 
-            if (!stored) return false;
+        for (const indexDef of metadata.indexes) {
+            const { name, ...index } = indexDef;
+            this._indexes.set(name, index);
+        }
 
-            // Type guard: reject if persisted type doesn't match current definition
-            if (stored._type && stored._type !== index.type) {
-                console.warn(`[IndexManager] Type mismatch for '${indexName}': stored=${stored._type}, expected=${index.type}`);
-                return false;
-            }
+        if (legacyLsKey) {
+            // Migrate definitions to IDB; drop the localStorage copy once written
+            this._saveIndexMetadata().then(() => _lsRemove(legacyLsKey)).catch(() => {});
+        }
 
-            let restored = null;
+        const blobByKey = new Map();
+        for (const record of blobs) {
+            if (record && record._id) blobByKey.set(record._id, record);
+        }
 
-            switch (index.type) {
-                case 'btree': {
-                    if (!stored._entries || !Array.isArray(stored._entries)) return false;
-                    restored = BTreeIndex.fromSortedEntries(stored._entries, 4);
-                    const v = restored.verify();
-                    if (!v.healthy) {
-                        console.warn(`[IndexManager] Persisted btree '${indexName}' is corrupt, will rebuild`);
-                        return false;
-                    }
-                    break;
-                }
-
-                case 'text': {
-                    if (!stored._data || !stored._data.invertedIndex) return false;
-                    restored = TextIndex.fromSerialized(stored._data);
-                    const v = restored.verify();
-                    if (!v.healthy) {
-                        console.warn(`[IndexManager] Persisted text index '${indexName}' is corrupt, will rebuild`);
-                        return false;
-                    }
-                    break;
-                }
-
-                case 'geo': {
-                    if (!stored._data || !stored._data.coords || !stored._data.docIds) return false;
-                    restored = GeoIndex.fromSerialized(stored._data);
-                    const v = restored.verify();
-                    if (!v.healthy) {
-                        console.warn(`[IndexManager] Persisted geo index '${indexName}' is corrupt, will rebuild`);
-                        return false;
-                    }
-                    break;
-                }
-
-                case 'hash': {
-                    if (!stored._entries || !Array.isArray(stored._entries)) return false;
-                    restored = HashIndex.fromSerialized(stored._entries);
-                    const v = restored.verify();
-                    if (!v.healthy) {
-                        console.warn(`[IndexManager] Persisted hash index '${indexName}' is corrupt, will rebuild`);
-                        return false;
-                    }
-                    break;
-                }
-
-                default:
-                    return false;
-            }
-
-            this._indexData.set(indexName, restored);
-            return true;
-        } catch (e) {
-            return false;
+        for (const indexName of this._indexes.keys()) {
+            this._startRestore(indexName, blobByKey.get(this._blobKey(indexName)) || null);
         }
     }
 
+    _startRestore(indexName, record) {
+        this._setState(indexName, 'restoring');
+        const promise = (async () => {
+            // Yield a macrotask: init() resolves first, each index decodes in its own task.
+            await new Promise(resolve => setTimeout(resolve, 0));
+            let structure = null;
+            try {
+                structure = this._structureFromRecord(indexName, record);
+            } catch (e) {
+                console.warn(`[IndexManager] Persisted index '${indexName}' is unreadable, will rebuild:`, e.message);
+            }
+            if (!structure && !record) {
+                try {
+                    structure = await this._restoreFromLegacy(indexName);
+                } catch (e) {
+                    structure = null;
+                }
+            }
+
+            if (structure) {
+                const index = this._indexes.get(indexName);
+                if (!index) return; // dropped meanwhile
+                this._replayPending(indexName, index, structure);
+                this._indexData.set(indexName, structure);
+                this._setState(indexName, 'ready');
+                if (this._legacyToDelete.has(indexName)) {
+                    this._schedulePersist(indexName); // migrate to the new format, then drop the legacy record
+                }
+                return;
+            }
+
+            if (!this._indexes.has(indexName)) return;
+            await this._rebuild(indexName);
+        })().catch(e => {
+            console.warn(`[IndexManager] Could not restore or rebuild index '${indexName}':`, e.message);
+        });
+        return this._track(promise);
+    }
+
+    /** Build a structure from a __meta blob record, or return null when it can't be used. */
+    _structureFromRecord(indexName, record) {
+        if (!record) return null;
+        const index = this._indexes.get(indexName);
+        if (!index) return null;
+
+        // Type guard: reject if persisted type doesn't match current definition
+        if (record._type && record._type !== index.type) {
+            console.warn(`[IndexManager] Type mismatch for '${indexName}': stored=${record._type}, expected=${index.type}`);
+            return null;
+        }
+
+        let payload = null;
+        if (record._blob instanceof Uint8Array) {
+            payload = this._serializer.deserialize(record._blob);
+        } else if (record._blob instanceof ArrayBuffer) {
+            payload = this._serializer.deserialize(new Uint8Array(record._blob));
+        } else if (record._entries !== undefined) {
+            payload = { entries: record._entries }; // legacy nested-array format
+        } else if (record._data !== undefined) {
+            payload = { data: record._data };
+        }
+        if (!payload) return null;
+
+        return this._structureFromPayload(index.type, payload);
+    }
+
+    _structureFromPayload(type, payload) {
+        switch (type) {
+            case 'btree':
+                if (!Array.isArray(payload.entries)) return null;
+                return BTreeIndex.fromSortedEntries(payload.entries, 4);
+            case 'hash':
+                if (!Array.isArray(payload.entries)) return null;
+                return HashIndex.fromSerialized(payload.entries);
+            case 'text':
+                if (!payload.data || !payload.data.invertedIndex) return null;
+                return TextIndex.fromSerialized(payload.data);
+            case 'geo':
+                if (!payload.data || !payload.data.coords || !payload.data.docIds) return null;
+                return GeoIndex.fromSerialized(payload.data);
+            default:
+                return null;
+        }
+    }
+
+    /** Read a pre-0.15 index record from the documents store, if one exists. */
+    async _restoreFromLegacy(indexName) {
+        const stored = await this._collection._indexedDB.get(
+            this._collection._db, this._collection._storeName, this._legacyKey(indexName)
+        );
+        if (!stored) return null;
+        const structure = this._structureFromRecord(indexName, stored);
+        if (structure) this._legacyToDelete.add(indexName);
+        return structure;
+    }
+
+    // ---- Persistence ----
+
     /**
-     * Persist a single index's entries to IDB.
-     * Stored as a document with reserved _id in the existing 'documents' store.
-     *
-     * Supported types:
-     *   btree → toSortedEntries()
-     *   text  → TextIndex.toSerializable()
-     *   geo   → GeoIndex.toSerializable() (Float64Array coords)
-     *   hash  → [[value, [docId, ...]], ...]
-     *
+     * Persist a single index to the __meta store.
      * @param {string} indexName
      */
     async _persistIndex(indexName) {
@@ -2733,11 +3264,10 @@ class IndexManager {
     }
 
     /**
-     * Serialize one index to a storable payload. SYNCHRONOUS on purpose: it must
-     * be callable from destroy() before _indexData is cleared, otherwise the
-     * pending write finds nothing left to persist.
+     * Serialize one index to a storable record. SYNCHRONOUS on purpose: it must
+     * be callable from destroy() before _indexData is cleared.
      * @param {string} indexName
-     * @returns {object|null} payload, or null if the index can't be serialized
+     * @returns {object|null} record, or null if the index can't be serialized
      * @private
      */
     _buildIndexPayload(indexName) {
@@ -2746,39 +3276,36 @@ class IndexManager {
         if (!indexData || !index) return null;
 
         try {
-            const payload = {
-                _id: `${IndexManager.IDX_PREFIX}${indexName}`,
-                _type: index.type,
-                _persisted_at: Date.now(),
-                _size: indexData.size || 0
-            };
-
+            let body;
             switch (index.type) {
                 case 'btree':
                     if (!(indexData instanceof BTreeIndex)) return null;
-                    payload._entries = indexData.toSortedEntries();
+                    body = { entries: indexData.toSortedEntries() };
                     break;
-
-                case 'text':
-                    if (!(indexData instanceof TextIndex)) return null;
-                    payload._data = indexData.toSerializable();
-                    break;
-
-                case 'geo':
-                    if (!(indexData instanceof GeoIndex)) return null;
-                    payload._data = indexData.toSerializable();
-                    break;
-
                 case 'hash':
                     if (!(indexData instanceof HashIndex)) return null;
-                    payload._entries = indexData.toSerializable();
+                    body = { entries: indexData.toSerializable() };
                     break;
-
+                case 'text':
+                    if (!(indexData instanceof TextIndex)) return null;
+                    body = { data: indexData.toSerializable() };
+                    break;
+                case 'geo':
+                    if (!(indexData instanceof GeoIndex)) return null;
+                    body = { data: indexData.toSerializable() };
+                    break;
                 default:
                     return null; // Unknown type, skip
             }
 
-            return payload;
+            return {
+                _id: this._blobKey(indexName),
+                _index: indexName,
+                _type: index.type,
+                _persisted_at: Date.now(),
+                _size: indexData.size || 0,
+                _blob: _ownBytes(this._serializer.serialize(body))
+            };
         } catch (e) {
             console.warn(`[IndexManager] Failed to serialize index '${indexName}':`, e.message);
             return null;
@@ -2786,18 +3313,28 @@ class IndexManager {
     }
 
     /**
-     * Write pre-built index payloads to IDB.
+     * Write pre-built index records to IDB in one transaction.
      * @param {Array<object>} payloads
      * @private
      */
     async _writeIndexPayloads(payloads) {
+        if (payloads.length === 0) return;
+        const idb = this._collection._db;
+        if (!idb || !idb.objectStoreNames.contains('__meta')) return;
+        try {
+            await Database._writeMetaMany(idb, payloads);
+        } catch (e) {
+            console.warn('[IndexManager] Failed to persist index data; will retry:', e.message);
+            for (const payload of payloads) this._dirtyIndexes.add(payload._index);
+            this._schedulePersist();
+            return;
+        }
+        // Migration complete for indexes that came from the legacy format
         for (const payload of payloads) {
-            try {
-                await this._collection._indexedDB.put(
-                    this._collection._db, this._collection._storeName, payload
-                );
-            } catch (e) {
-                console.warn(`[IndexManager] Failed to persist index '${payload._id}':`, e.message);
+            if (this._legacyToDelete.delete(payload._index)) {
+                this._collection._indexedDB.delete(
+                    this._collection._db, this._collection._storeName, this._legacyKey(payload._index)
+                ).catch(() => {});
             }
         }
     }
@@ -2805,36 +3342,44 @@ class IndexManager {
     /**
      * Schedule a debounced persist for modified indexes.
      * Coalesces rapid writes into a single IDB save.
-     * @param {string} indexName
+     * @param {string} [indexName]
      */
     _schedulePersist(indexName) {
-        this._dirtyIndexes.add(indexName);
-
+        if (indexName !== undefined) this._dirtyIndexes.add(indexName);
         if (this._persistTimer) return;
 
-        this._persistTimer = setTimeout(async () => {
+        this._persistTimer = setTimeout(() => {
             this._persistTimer = null;
-            const dirty = Array.from(this._dirtyIndexes);
-            this._dirtyIndexes.clear();
-
-            for (const name of dirty) {
-                await this._persistIndex(name);
-            }
+            this._persistDirty();
         }, this._persistDelay);
     }
 
-    /** Flush any pending index persistence immediately (e.g., before page unload) */
+    _persistDirty() {
+        if (this._persisting) return this._persisting;
+        const payloads = [];
+        for (const name of this._dirtyIndexes) {
+            if (!this.isReady(name)) continue; // will be persisted when its rebuild completes
+            const payload = this._buildIndexPayload(name);
+            if (payload) payloads.push(payload);
+        }
+        this._dirtyIndexes.clear();
+        this._persisting = this._writeIndexPayloads(payloads).finally(() => {
+            this._persisting = null;
+        });
+        return this._persisting;
+    }
+
+    /** Flush any pending index persistence immediately (e.g., before close) */
     async flushPersistence() {
         if (this._persistTimer) {
             clearTimeout(this._persistTimer);
             this._persistTimer = null;
         }
-        const dirty = Array.from(this._dirtyIndexes);
-        this._dirtyIndexes.clear();
-        for (const name of dirty) {
-            await this._persistIndex(name);
-        }
+        if (this._persisting) await this._persisting;
+        if (this._dirtyIndexes.size > 0) await this._persistDirty();
     }
+
+    // ---- Structures ----
 
     _createIndexStructure(type) {
         switch (type) {
@@ -2851,13 +3396,37 @@ class IndexManager {
         }
     }
 
+    /** B-tree and hash indexes are keyed; text and geo indexes are not. */
+    static _isKeyedType(type) {
+        return type === 'btree' || type === 'hash';
+    }
+
+    /**
+     * Multikey expansion: an array value indexes each element (MongoDB
+     * semantics), so { tags: 'a' } finds { tags: ['a', 'b'] } through the
+     * index exactly as the scan does. null/undefined never produce keys.
+     */
+    static _expandKeys(value) {
+        if (Array.isArray(value)) {
+            const keys = [];
+            for (let i = 0; i < value.length; i++) {
+                const v = value[i];
+                if (v !== undefined && v !== null && !Array.isArray(v)) keys.push(v);
+            }
+            return keys;
+        }
+        return value === undefined || value === null ? [] : [value];
+    }
+
+    static _describeKey(key) {
+        try { return JSON.stringify(key); } catch (e) { return String(key); }
+    }
+
     _addToIndex(indexData, value, docId, type) {
         switch (type) {
             case 'btree':
-                indexData.insert(value, docId);
-                break;
             case 'hash':
-                indexData.insert(value, docId);
+                for (const key of IndexManager._expandKeys(value)) indexData.insert(key, docId);
                 break;
             case 'text':
                 indexData.addDocument(value, docId);
@@ -2868,62 +3437,207 @@ class IndexManager {
         }
     }
 
+    _applyChange(index, indexData, docId, oldValue, newValue) {
+        switch (index.type) {
+            case 'btree':
+            case 'hash':
+                for (const key of IndexManager._expandKeys(oldValue)) indexData.remove(key, docId);
+                for (const key of IndexManager._expandKeys(newValue)) indexData.insert(key, docId);
+                break;
+            case 'text':
+                if (oldValue || newValue) {
+                    indexData.updateDocument(docId, newValue || '');
+                }
+                break;
+            case 'geo':
+                if (oldValue) indexData.removePoint(docId);
+                if (newValue) indexData.addPoint(newValue, docId);
+                break;
+        }
+    }
+
+    _replayPending(indexName, index, indexData) {
+        const queue = this._pendingWrites.get(indexName);
+        this._pendingWrites.delete(indexName);
+        if (!queue || queue.length === 0) return;
+        for (const w of queue) {
+            this._applyChange(index, indexData, w.docId, w.oldValue, w.newValue);
+        }
+        this._schedulePersist(indexName);
+    }
+
     async _hashVal(val) {
         const msg = new TextEncoder().encode(String(val));
         const hash = await crypto.subtle.digest('SHA-256', msg);
         return this._base64.encode(new Uint8Array(hash));
     }
 
+    /** Hash a value for a hashed index — element-wise for arrays (multikey). */
+    async _hashKeys(value) {
+        if (value === undefined || value === null) return value;
+        if (Array.isArray(value)) {
+            const out = [];
+            for (const v of value) if (v !== undefined && v !== null) out.push(await this._hashVal(v));
+            return out;
+        }
+        return this._hashVal(value);
+    }
+
+    /**
+     * The part of a field condition an index can answer, or null when the
+     * index cannot be used for it. The result is only ever a SUPERSET of the
+     * true matches: Collection.query() re-applies the full filter afterwards.
+     *
+     *   btree: equality, $eq, $in, $gt/$gte/$lt/$lte (ranges not on hashed indexes)
+     *   hash:  equality, $eq, $in
+     *   text:  $search
+     *   geo:   $near, $within
+     * null literals, object/array literals and RegExps always scan.
+     */
+    usablePredicate(indexName, cond) {
+        const index = this._indexes.get(indexName);
+        if (!index) return null;
+
+        // `exact` means the index answers this field condition completely, so
+        // Collection.query() can skip re-evaluating it (it still evaluates the
+        // other fields). Text and geo conditions are the ones worth skipping:
+        // their scan-side evaluation tokenizes or does trigonometry per document.
+        if (index.type === 'text') {
+            if (!_isPlainObject(cond) || typeof cond.$search !== 'string') return null;
+            return { predicate: { $search: cond.$search }, exact: Object.keys(cond).length === 1 };
+        }
+        if (index.type === 'geo') {
+            if (!_isPlainObject(cond)) return null;
+            const single = Object.keys(cond).length === 1;
+            if (cond.$near && _isGeoPoint(cond.$near.coordinates)) return { predicate: { $near: cond.$near }, exact: single };
+            if (cond.$within) return { predicate: { $within: cond.$within }, exact: single };
+            return null;
+        }
+
+        const keyable = v => v !== undefined && v !== null && !Array.isArray(v) && !(v instanceof RegExp) &&
+            !_isPlainObject(v) && !(index.type === 'hash' && typeof v === 'object');
+
+        if (cond instanceof RegExp) return null;
+        if (!_isPlainObject(cond) || Object.keys(cond).length === 0 || Object.keys(cond)[0].charCodeAt(0) !== 36) {
+            return keyable(cond) ? { predicate: { $eq: cond }, exact: false } : null; // literal
+        }
+
+        if (cond.$eq !== undefined) return keyable(cond.$eq) ? { predicate: { $eq: cond.$eq }, exact: false } : null;
+        if (cond.$in !== undefined) {
+            return Array.isArray(cond.$in) && cond.$in.length > 0 && cond.$in.every(keyable)
+                ? { predicate: { $in: cond.$in }, exact: false } : null;
+        }
+        if (index.type === 'btree' && !index.hashed) {
+            const range = {};
+            for (const op of ['$gt', '$gte', '$lt', '$lte']) {
+                if (cond[op] !== undefined && keyable(cond[op])) range[op] = cond[op];
+            }
+            if (Object.keys(range).length > 0) return { predicate: range, exact: false };
+        }
+        return null;
+    }
+
+    /**
+     * Check `doc` against every unique index before it is written.
+     * @param {string} docId id the document will have (its own entries are ignored)
+     * @param {object} doc document data
+     * @param {Map} [batchSeen] per-batch memory so two new documents in one
+     *        batch cannot share a unique value
+     * @returns {Promise<string|null>} violation message, or null when clear
+     */
+    async checkUnique(docId, doc, batchSeen = null) {
+        for (const [indexName, index] of this._indexes) {
+            if (!index.unique || !IndexManager._isKeyedType(index.type)) continue;
+
+            let value = this._getFieldValue(doc, index.fieldPath);
+            if (value === undefined || value === null) continue;
+            if (index.hashed) value = await this._hashKeys(value);
+            const keys = IndexManager._expandKeys(value);
+            if (keys.length === 0) continue;
+
+            if (this._state.get(indexName) !== 'ready') await this.whenReady(indexName);
+            const indexData = this._indexData.get(indexName);
+
+            for (const key of keys) {
+                if (indexData) {
+                    const holders = indexData.find(key);
+                    for (let i = 0; i < holders.length; i++) {
+                        if (holders[i] !== docId) {
+                            return `Unique index '${indexName}': value ${IndexManager._describeKey(key)} already exists`;
+                        }
+                    }
+                }
+                if (batchSeen) {
+                    let seenKeys = batchSeen.get(indexName);
+                    if (!seenKeys) { seenKeys = new Map(); batchSeen.set(indexName, seenKeys); }
+                    const owner = seenKeys.get(key);
+                    if (owner !== undefined && owner !== docId) {
+                        return `Unique index '${indexName}': value ${IndexManager._describeKey(key)} appears twice in this batch`;
+                    }
+                    seenKeys.set(key, docId);
+                }
+            }
+        }
+        return null;
+    }
+
+    // ---- Writes ----
+
     async updateIndexForDocument(docId, oldDoc, newDoc) {
         for (const [indexName, index] of this._indexes) {
-            const indexData = this._indexData.get(indexName);
-            if (!indexData) continue;
+            const state = this._state.get(indexName);
+            if (state === 'failed') continue;
 
             let oldValue = oldDoc ? this._getFieldValue(oldDoc, index.fieldPath) : undefined;
             let newValue = newDoc ? this._getFieldValue(newDoc, index.fieldPath) : undefined;
 
             if (index.hashed) {
-                if (oldValue) oldValue = await this._hashVal(oldValue);
-                if (newValue) newValue = await this._hashVal(newValue);
+                oldValue = await this._hashKeys(oldValue);
+                newValue = await this._hashKeys(newValue);
             }
 
             if (oldValue === newValue) continue;
 
-            switch (index.type) {
-                case 'btree':
-                    if (oldValue !== undefined) indexData.remove(oldValue, docId);
-                    if (newValue !== undefined) indexData.insert(newValue, docId);
-                    break;
-                case 'hash':
-                    if (oldValue !== undefined) indexData.remove(oldValue, docId);
-                    if (newValue !== undefined) indexData.insert(newValue, docId);
-                    break;
-                case 'text':
-                    if (oldValue || newValue) {
-                        indexData.updateDocument(docId, newValue || '');
-                    }
-                    break;
-                case 'geo':
-                    if (oldValue) indexData.removePoint(docId);
-                    if (newValue) indexData.addPoint(newValue, docId);
-                    break;
+            const indexData = this._indexData.get(indexName);
+            if (this._state.get(indexName) !== 'ready' || !indexData) {
+                // Not ready: buffer, replayed before the index becomes ready
+                const queue = this._pendingWrites.get(indexName);
+                if (queue) queue.push({ docId, oldValue, newValue });
+                continue;
             }
 
-            // Schedule async persistence for modified indexes (all types)
+            this._applyChange(index, indexData, docId, oldValue, newValue);
             this._schedulePersist(indexName);
         }
     }
 
+    // ---- Queries ----
+
     async query(indexName, queryOptions) {
         const index = this._indexes.get(indexName);
-        const indexData = this._indexData.get(indexName);
-
-        if (!index || !indexData) {
-            throw new Error(`Index '${indexName}' not found`);
+        if (!index) {
+            throw new LacertaDBError(`Index '${indexName}' not found`, 'INDEX_NOT_FOUND');
         }
 
-        if (index.hashed && typeof queryOptions !== 'object') {
-            queryOptions = await this._hashVal(queryOptions);
+        if (this._state.get(indexName) !== 'ready') {
+            // restoring (a decode) or rebuilding (a scan): wait rather than answer from nothing.
+            // Collection.query() avoids picking a rebuilding index in the first place.
+            await this.whenReady(indexName);
+        }
+        const indexData = this._indexData.get(indexName);
+        if (!this.isReady(indexName) || !indexData) {
+            throw new LacertaDBError(`Index '${indexName}' is not ready`, 'INDEX_NOT_READY');
+        }
+
+        if (index.hashed) {
+            if (_isPlainObject(queryOptions)) {
+                const hashed = {};
+                if (queryOptions.$eq !== undefined) hashed.$eq = await this._hashVal(queryOptions.$eq);
+                if (Array.isArray(queryOptions.$in)) hashed.$in = await Promise.all(queryOptions.$in.map(v => this._hashVal(v)));
+                queryOptions = hashed; // ranges are meaningless on hashed keys and are dropped
+            } else {
+                queryOptions = await this._hashVal(queryOptions);
+            }
         }
 
         return this._queryIndex(indexData, queryOptions, index.type);
@@ -2954,6 +3668,15 @@ class IndexManager {
         if (options.$eq !== undefined) {
             const docs = indexData.find(options.$eq);
             docs.forEach(doc => results.add(doc));
+            return Array.from(results);
+        }
+
+        if (Array.isArray(options.$in)) {
+            for (const value of options.$in) {
+                const docs = indexData.find(value);
+                for (let i = 0; i < docs.length; i++) results.add(docs[i]);
+            }
+            return Array.from(results);
         }
 
         const hasGte = options.$gte !== undefined;
@@ -2975,6 +3698,9 @@ class IndexManager {
     }
 
     _queryHash(indexData, options) {
+        if (typeof options !== 'object' || options === null) {
+            return indexData.find(options);
+        }
         if (options.$eq !== undefined) {
             return indexData.find(options.$eq);
         }
@@ -3002,7 +3728,7 @@ class IndexManager {
         if (options.$near) {
             return indexData.findNear(
                 options.$near.coordinates,
-                options.$near.maxDistance || 1000
+                options.$near.maxDistance === undefined ? Infinity : options.$near.maxDistance
             );
         }
         if (options.$within) {
@@ -3011,15 +3737,24 @@ class IndexManager {
         return [];
     }
 
-    dropIndex(indexName) {
+    async dropIndex(indexName) {
         this._indexes.delete(indexName);
         this._indexData.delete(indexName);
         this._dirtyIndexes.delete(indexName);
-        this._saveIndexMetadata();
+        this._pendingWrites.delete(indexName);
+        this._setState(indexName, 'failed'); // settles any waiter
+        this._state.delete(indexName);
+        this._ready.delete(indexName);
+        await this._saveIndexMetadata();
 
-        // Remove persisted index from IDB (fire-and-forget)
-        const docId = `${IndexManager.IDX_PREFIX}${indexName}`;
-        this._collection._indexedDB.delete(this._collection._db, this._collection._storeName, docId).catch(() => {});
+        // Remove persisted index data (new and legacy locations)
+        const idb = this._collection._db;
+        if (idb && idb.objectStoreNames.contains('__meta')) {
+            Database._deleteMeta(idb, this._blobKey(indexName)).catch(() => {});
+        }
+        this._collection._indexedDB.delete(
+            this._collection._db, this._collection._storeName, this._legacyKey(indexName)
+        ).catch(() => {});
     }
 
     _getFieldValue(doc, path) {
@@ -3027,92 +3762,21 @@ class IndexManager {
     }
 
     async _saveIndexMetadata() {
-        const metaKey = `idxmeta_${this._collection.database.name}_${this._collection.name}`;
-
         const metadata = {
             indexes: Array.from(this._indexes.entries()).map(([name, index]) => ({
                 name,
                 ...index
             }))
         };
-        const serialized = this._serializer.serialize(metadata);
-        const encoded = this._base64.encode(serialized);
+        const bytes = _ownBytes(this._serializer.serialize(metadata));
 
         const idb = this._collection._db;
         if (idb && idb.objectStoreNames.contains('__meta')) {
-            Database._writeMeta(idb, metaKey, { data: encoded }).catch(e => {
-                console.warn('IndexManager metadata IDB save failed:', e);
-            });
+            await Database._writeMeta(idb, this._metaKey(), { bytes });
         } else {
             // Fallback: localStorage
-            const key = `lacertadb_${this._collection.database.name}_${this._collection.name}_indexes`;
-            localStorage.setItem(key, encoded);
-        }
-    }
-
-    /**
-     * Load index definitions and restore persisted index data.
-     * FAST PATH: Restore BTree from persisted entries (no document scanning).
-     * SLOW PATH: Full rebuild only if persisted data is missing/corrupt.
-     */
-    async loadIndexMetadata() {
-        const metaKey = `idxmeta_${this._collection.database.name}_${this._collection.name}`;
-        let encoded = null;
-
-        // Try IDB first
-        const idb = this._collection._db;
-        if (idb && idb.objectStoreNames.contains('__meta')) {
-            try {
-                const stored = await Database._readMeta(idb, metaKey);
-                if (stored && stored.data) {
-                    encoded = stored.data;
-                }
-            } catch (e) { /* fallback to localStorage */ }
-        }
-
-        // Fallback: localStorage (for migration)
-        if (!encoded) {
-            const lsKey = `lacertadb_${this._collection.database.name}_${this._collection.name}_indexes`;
-            const lsStored = localStorage.getItem(lsKey);
-            if (lsStored) {
-                encoded = lsStored;
-                // Migrate to IDB on next save
-                localStorage.removeItem(lsKey);
-            }
-        }
-
-        if (!encoded) return;
-
-        try {
-            const decoded = this._base64.decode(encoded);
-            const metadata = this._serializer.deserialize(decoded);
-
-            if (!metadata || !Array.isArray(metadata.indexes)) return;
-
-            for (const indexDef of metadata.indexes) {
-                const { name, ...index } = indexDef;
-                this._indexes.set(name, index);
-            }
-
-            // Try to restore each index from persisted IDB data (fast path).
-            // Only fall back to full rebuild for indexes that can't be restored.
-            const needsRebuild = [];
-
-            for (const [indexName, index] of this._indexes) {
-                const restored = await this._restoreIndex(indexName);
-                if (!restored) {
-                    needsRebuild.push(indexName);
-                }
-            }
-
-            if (needsRebuild.length > 0) {
-                // Rebuild only the indexes that couldn't be restored
-                for (const indexName of needsRebuild) {
-                    await this.rebuildIndex(indexName);
-                }
-            }
-        } catch (error) {
-            console.error('Failed to load index metadata:', error);
+            const key = `lacertadb_${this._dbName}_${this._collName}_indexes`;
+            _lsSet(key, this._base64.encode(bytes));
         }
     }
 
@@ -3122,6 +3786,7 @@ class IndexManager {
             const indexData = this._indexData.get(name);
             stats[name] = {
                 ...index,
+                state: this._state.get(name) || 'unknown',
                 size: indexData ? indexData.size || indexData.length || 0 : 0,
                 memoryUsage: this._estimateMemoryUsage(indexData)
             };
@@ -3145,17 +3810,22 @@ class IndexManager {
         return 0;
     }
 
+    /**
+     * Verify every index (waits for in-flight restores first) and rebuild the
+     * ones that fail. Opt-in: this is no longer run on every load.
+     */
     async verifyIndexes() {
+        await this.ready();
         const report = {};
         for (const [name, index] of this._indexes) {
             const indexData = this._indexData.get(name);
             if (!indexData) {
                 report[name] = { status: 'missing', rebuilt: true };
-                await this.rebuildIndex(name);
+                await this._rebuild(name);
             } else if (indexData.verify) {
                 const result = indexData.verify();
                 if (result.requiresRebuild) {
-                    await this.rebuildIndex(name);
+                    await this._rebuild(name);
                     result.rebuilt = true;
                 }
                 report[name] = result;
@@ -3179,6 +3849,7 @@ class IndexManager {
         // Snapshot dirty indexes BEFORE clearing the structures below.
         const payloads = [];
         for (const name of this._dirtyIndexes) {
+            if (!this.isReady(name)) continue;
             const payload = this._buildIndexPayload(name);
             if (payload) payloads.push(payload);
         }
@@ -3191,10 +3862,13 @@ class IndexManager {
         this._indexData.clear();
         this._indexes.clear();
         this._dirtyIndexes.clear();
-        this._indexQueue = [];
-        this._processing = false;
+        this._pendingWrites.clear();
+        for (const name of Array.from(this._ready.keys())) this._setState(name, 'failed');
+        this._state.clear();
+        this._ready.clear();
 
-        return this._writeIndexPayloads(payloads);
+        const pending = this._persisting ? this._persisting.catch(() => {}) : Promise.resolve();
+        return pending.then(() => this._writeIndexPayloads(payloads));
     }
 }
 
@@ -3581,7 +4255,7 @@ class Document {
 
     async pack(encryptionUtil = null) {
         try {
-            let packed = this._serializer.serialize(this.data);
+            let packed = _ownBytes(this._serializer.serialize(this.data));
             if (this._compressed) {
                 packed = await this._compression.compress(packed);
             }
@@ -3628,7 +4302,7 @@ class Document {
     }
 
     packSync() {
-        let packed = this._serializer.serialize(this.data);
+        let packed = _ownBytes(this._serializer.serialize(this.data));
         if (this._compressed) {
             packed = this._compression.compressSync(packed);
         }
@@ -3680,126 +4354,209 @@ class Document {
 // Metadata Classes
 // ========================
 
-class CollectionMetadata {
-    constructor(name, data = {}, serializer, base64, dbName, idb = null) {
-        this.name = name;
+/**
+ * Shared persistence for the small metadata records kept in the __meta store
+ * (with a localStorage fallback when no IDB connection is available).
+ *
+ * Contract: the dirty flag is cleared only once IDB reports the write
+ * complete; a failed write keeps the record dirty and schedules a retry.
+ * flush() forces the pending write and rejects if it cannot land.
+ */
+class _PersistedMeta {
+    constructor(serializer, base64, idb, metaKey, lsKey) {
         this._serializer = serializer;
         this._base64 = base64;
-        this._dbName = dbName;
-        this._idb = idb; // IDB connection for async persistence
-        this._metaKey = dbName ? `collmeta_${dbName}_${name}` : null;
-
-        // Aggregate stats
-        this.sizeKB = data.sizeKB || 0;
-        this.length = data.length || 0;
-        this.createdAt = data.createdAt || Date.now();
-        this.modifiedAt = data.modifiedAt || Date.now();
-
-        // Per-document tracking: single Map<docId, {size, modified, permanent, attachments}>
-        // Halves Map overhead vs. 4 separate Maps with identical key sets.
-        this._docMeta = new Map();
-
-        // Hydrate from persisted data (supports both old 4-map and new unified format)
-        if (data._docMeta) {
-            // New unified format
-            for (const [docId, meta] of data._docMeta) {
-                this._docMeta.set(docId, meta);
-            }
-        } else if (data._docSizes) {
-            // Legacy 4-map format — migrate on load
-            const sizes = new Map(data._docSizes);
-            const modified = new Map(data._docModified || []);
-            const permanent = new Map(data._docPermanent || []);
-            const attachments = new Map(data._docAttachments || []);
-            for (const [docId, size] of sizes) {
-                this._docMeta.set(docId, {
-                    size,
-                    modified: modified.get(docId) || Date.now(),
-                    permanent: permanent.get(docId) || false,
-                    attachments: attachments.get(docId) || 0
-                });
-            }
-        }
-
-        // Debounced persistence
+        this._idb = idb;
+        this._metaKey = metaKey;
+        this._lsKey = lsKey;
         this._dirty = false;
-        this._saveTimer = null;
+        this._cancelSave = null;
+        this._persisting = null;
+        this._lastError = null;
+        this._retryDelay = 1000;
+        this._legacyLsKey = null; // set when hydrated from localStorage: removed after the first IDB write
     }
 
-    /** Set the IDB connection for persistence (called after Database.init()) */
+    /** Set the IDB connection for persistence */
     setIDB(idb) {
         this._idb = idb;
     }
 
-    // ---- Mutations (in-memory only, schedule async save) ----
+    /** @abstract Plain object to serialize */
+    _toStorable() { return {}; }
 
-    addDocument(docId, sizeKB, isPermanent = false, attachmentCount = 0) {
-        this._docMeta.set(docId, {
-            size: sizeKB,
-            modified: Date.now(),
-            permanent: isPermanent,
-            attachments: attachmentCount
+    _cancelTimer() {
+        if (this._cancelSave) {
+            this._cancelSave();
+            this._cancelSave = null;
+        }
+    }
+
+    _scheduleSave(delay) {
+        this._dirty = true;
+        if (this._cancelSave) return;
+        this._cancelSave = _idle(() => {
+            this._cancelSave = null;
+            this._persistToStorage();
+        }, delay === undefined ? 300 : delay);
+    }
+
+    /**
+     * Persist now. Returns the write promise (never rejects; failures are
+     * recorded and retried).
+     * @returns {Promise<void>}
+     */
+    _persistToStorage() {
+        if (this._persisting) return this._persisting;
+        if (!this._dirty || !this._serializer || !this._base64 || !this._metaKey) return Promise.resolve();
+
+        let bytes;
+        try {
+            bytes = _ownBytes(this._serializer.serialize(this._toStorable()));
+        } catch (e) {
+            this._lastError = e;
+            console.error(`${this.constructor.name} serialization failed:`, e);
+            return Promise.resolve();
+        }
+
+        this._dirty = false;
+        const idb = this._idb;
+        const legacyKey = this._legacyLsKey;
+
+        this._persisting = (async () => {
+            if (idb && idb.objectStoreNames.contains('__meta')) {
+                await Database._writeMeta(idb, this._metaKey, { bytes });
+                if (legacyKey) {
+                    _lsRemove(legacyKey);
+                    if (this._legacyLsKey === legacyKey) this._legacyLsKey = null;
+                }
+            } else if (this._lsKey) {
+                // Fallback: localStorage (only if IDB not available)
+                if (!_lsSet(this._lsKey, this._base64.encode(bytes))) {
+                    throw new LacertaDBError('localStorage write failed', 'META_WRITE_FAILED');
+                }
+            }
+            this._lastError = null;
+        })().then(() => {
+            this._persisting = null;
+            if (this._dirty) this._scheduleSave();
+        }, e => {
+            this._persisting = null;
+            this._lastError = e;
+            this._dirty = true;
+            if (e && (e.name === 'QuotaExceededError' || (e.originalError && e.originalError.name === 'QuotaExceededError'))) {
+                console.error(`CRITICAL: ${this.constructor.name} save failed — quota exceeded`);
+                _emit('lacertadb:quotaexceeded', { source: this.constructor.name, key: this._metaKey });
+            } else {
+                console.warn(`${this.constructor.name} save failed; will retry:`, e);
+            }
+            this._scheduleSave(this._retryDelay);
         });
+        return this._persisting;
+    }
 
+    /**
+     * Force pending changes to storage.
+     * @returns {Promise<void>} rejects if the data could not be written
+     */
+    async flush() {
+        this._cancelTimer();
+        for (let attempt = 0; attempt < 3; attempt++) {
+            if (this._persisting) await this._persisting;
+            if (!this._dirty) return;
+            await this._persistToStorage();
+        }
+        if (this._dirty) {
+            throw new LacertaDBError(`${this.constructor.name} flush failed`, 'META_FLUSH_FAILED', this._lastError);
+        }
+    }
+
+    /** Force immediate save (for critical operations like clearAll) */
+    save() {
+        this._dirty = true;
+        this._cancelTimer();
+        return this._persistToStorage();
+    }
+
+    /** Stop timers. Does not flush — callers flush() first. */
+    destroy() {
+        this._cancelTimer();
+    }
+
+    /** Decode a pre-read __meta record or the legacy localStorage copy. */
+    static _hydrate(record, lsKey, serializer, base64) {
+        const bytes = _metaBytes(record, base64);
+        if (bytes) {
+            return { data: serializer.deserialize(bytes), legacyLsKey: null };
+        }
+        const lsStored = lsKey ? _lsGet(lsKey) : null;
+        if (lsStored) {
+            return { data: serializer.deserialize(base64.decode(lsStored)), legacyLsKey: lsKey };
+        }
+        return { data: null, legacyLsKey: null };
+    }
+}
+
+class CollectionMetadata extends _PersistedMeta {
+    constructor(name, data = {}, serializer, base64, dbName, idb = null) {
+        super(
+            serializer, base64, idb,
+            dbName ? `collmeta_${dbName}_${name}` : null,
+            dbName ? `lacertadb_${dbName}_${name}_collmeta` : null
+        );
+        this.name = name;
+        this._dbName = dbName;
+
+        // Aggregate stats only. Per-document tracking used to live here as a
+        // Map of every document id; it made collection init O(N) and drifted
+        // from the store. Ordering by age now uses the IDB 'modified' index.
+        this.sizeKB = data.sizeKB || 0;
+        this.length = data.length || 0;
+        this.createdAt = data.createdAt || Date.now();
+        this.modifiedAt = data.modifiedAt || Date.now();
+    }
+
+    _toStorable() {
+        return {
+            sizeKB: this.sizeKB,
+            length: this.length,
+            createdAt: this.createdAt,
+            modifiedAt: this.modifiedAt
+        };
+    }
+
+    // ---- Mutations (in-memory, schedule async save) ----
+
+    addDocument(docId, sizeKB) {
         this.sizeKB += sizeKB;
         this.length++;
         this.modifiedAt = Date.now();
         this._scheduleSave();
     }
 
-    updateDocument(docId, newSizeKB, isPermanent = false, attachmentCount = 0) {
-        const existing = this._docMeta.get(docId);
-        const oldSize = existing ? existing.size : 0;
-        this.sizeKB = this.sizeKB - oldSize + newSizeKB;
-
-        this._docMeta.set(docId, {
-            size: newSizeKB,
-            modified: Date.now(),
-            permanent: isPermanent,
-            attachments: attachmentCount
-        });
-
+    updateDocument(docId, oldSizeKB, newSizeKB) {
+        this.sizeKB = Math.max(0, this.sizeKB - oldSizeKB + newSizeKB);
         this.modifiedAt = Date.now();
         this._scheduleSave();
     }
 
-    removeDocument(docId) {
-        const existing = this._docMeta.get(docId);
-        const sizeKB = existing ? existing.size : 0;
-        this.sizeKB -= sizeKB;
-        this.length--;
-
-        this._docMeta.delete(docId);
-
+    removeDocument(docId, sizeKB) {
+        this.sizeKB = Math.max(0, this.sizeKB - sizeKB);
+        this.length = Math.max(0, this.length - 1);
         this.modifiedAt = Date.now();
         this._scheduleSave();
     }
 
-    // ---- Queries (instant from memory) ----
-
-    getOldestNonPermanentDocuments(count) {
-        const candidates = [];
-        for (const [docId, meta] of this._docMeta) {
-            if (!meta.permanent) {
-                candidates.push({ id: docId, modified: meta.modified });
-            }
-        }
-        candidates.sort((a, b) => a.modified - b.modified);
-        return candidates.slice(0, count).map(c => c.id);
+    reset() {
+        this.sizeKB = 0;
+        this.length = 0;
+        this.modifiedAt = Date.now();
+        this._scheduleSave();
     }
 
-    getDocumentSize(docId) {
-        const meta = this._docMeta.get(docId);
-        return meta ? meta.size : 0;
-    }
-
-    isDocumentPermanent(docId) {
-        const meta = this._docMeta.get(docId);
-        return meta ? meta.permanent : false;
-    }
-
-    hasDocument(docId) {
-        return this._docMeta.has(docId);
+    /** @deprecated use reset() */
+    clear() {
+        this.reset();
     }
 
     // ---- Aggregate snapshot (for DatabaseMetadata) ----
@@ -3813,243 +4570,78 @@ class CollectionMetadata {
         };
     }
 
-    // ---- Persistence ----
+    // ---- Loading ----
 
-    _scheduleSave() {
-        this._dirty = true;
-        if (this._saveTimer) return;
-
-        const save = () => {
-            this._saveTimer = null;
-            if (!this._dirty) return;
-            this._persistToStorage();
-        };
-
-        if (typeof window !== 'undefined' && window.requestIdleCallback) {
-            this._saveTimer = window.requestIdleCallback(save);
-        } else {
-            this._saveTimer = setTimeout(save, 300);
-        }
-    }
-
-    _flushSync() {
-        if (!this._dirty) return;
-        // Can't do sync IDB writes — trigger async persist and hope it completes
-        this._persistToStorage();
-    }
-
-    _persistToStorage() {
-        if (!this._metaKey || !this._serializer || !this._base64) return;
-
-        const dataToStore = {
-            sizeKB: this.sizeKB,
-            length: this.length,
-            createdAt: this.createdAt,
-            modifiedAt: this.modifiedAt,
-            _docMeta: Array.from(this._docMeta.entries())
-        };
-
-        try {
-            const serialized = this._serializer.serialize(dataToStore);
-            const encoded = this._base64.encode(serialized);
-
-            if (this._idb && this._idb.objectStoreNames.contains('__meta')) {
-                // Primary: async IDB write (non-blocking)
-                Database._writeMeta(this._idb, this._metaKey, { data: encoded }).catch(e => {
-                    console.warn('CollectionMetadata IDB save failed:', e);
-                });
-                this._dirty = false;
-            } else {
-                // Fallback: localStorage (only if IDB not available)
-                const lsKey = `lacertadb_${this._dbName}_${this.name}_collmeta`;
-                localStorage.setItem(lsKey, encoded);
-                this._dirty = false;
-            }
-        } catch (e) {
-            if (e.name === 'QuotaExceededError') {
-                // Fallback: persist only aggregate stats
-                console.warn('CollectionMetadata: quota exceeded, saving aggregates only');
-                try {
-                    const fallback = {
-                        sizeKB: this.sizeKB, length: this.length,
-                        createdAt: this.createdAt, modifiedAt: this.modifiedAt
-                    };
-                    const serialized = this._serializer.serialize(fallback);
-                    const encoded = this._base64.encode(serialized);
-                    if (this._idb && this._idb.objectStoreNames.contains('__meta')) {
-                        Database._writeMeta(this._idb, this._metaKey, { data: encoded }).catch(() => {});
-                    }
-                    this._dirty = false;
-                } catch (e2) {
-                    console.error('CollectionMetadata: fallback save also failed:', e2);
-                }
-            } else {
-                console.error('CollectionMetadata save failed:', e);
-            }
-        }
-    }
-
-    /** Load from IDB with localStorage migration fallback */
-    static async loadAsync(dbName, collName, serializer, base64, idb) {
-        const metaKey = `collmeta_${dbName}_${collName}`;
-
-        // Try IDB first
-        if (idb && idb.objectStoreNames.contains('__meta')) {
-            try {
-                const stored = await Database._readMeta(idb, metaKey);
-                if (stored && stored.data) {
-                    const decoded = base64.decode(stored.data);
-                    const data = serializer.deserialize(decoded);
-                    return new CollectionMetadata(collName, data, serializer, base64, dbName, idb);
-                }
-            } catch (e) {
-                console.warn('CollectionMetadata IDB load failed, trying localStorage:', e);
-            }
-        }
-
-        // Fallback: localStorage (for migration)
+    /**
+     * Build from a __meta record already read by Collection.init() (null when
+     * absent), falling back to the legacy localStorage copy.
+     */
+    static fromRecord(collName, record, serializer, base64, dbName, idb) {
         const lsKey = `lacertadb_${dbName}_${collName}_collmeta`;
-        const lsStored = localStorage.getItem(lsKey);
-        if (lsStored) {
-            try {
-                const decoded = base64.decode(lsStored);
-                const data = serializer.deserialize(decoded);
-                const meta = new CollectionMetadata(collName, data, serializer, base64, dbName, idb);
-                // Migrate to IDB and remove localStorage key
-                meta._dirty = true;
-                meta._persistToStorage();
-                localStorage.removeItem(lsKey);
-                return meta;
-            } catch (e) {
-                console.warn('CollectionMetadata localStorage corrupted, resetting:', e);
-            }
+        let hydrated = { data: null, legacyLsKey: null };
+        try {
+            hydrated = _PersistedMeta._hydrate(record, lsKey, serializer, base64);
+        } catch (e) {
+            console.warn('CollectionMetadata is unreadable, resetting aggregates:', e);
         }
-
-        return new CollectionMetadata(collName, {}, serializer, base64, dbName, idb);
+        const meta = new CollectionMetadata(collName, hydrated.data || {}, serializer, base64, dbName, idb);
+        if (hydrated.legacyLsKey) {
+            meta._legacyLsKey = hydrated.legacyLsKey;
+            meta._scheduleSave(); // migrate to IDB; localStorage key removed after the write lands
+        }
+        return meta;
     }
 
-    static load(dbName, collName, serializer, base64) {
-        // Synchronous fallback for backward compat
-        const key = `lacertadb_${dbName}_${collName}_collmeta`;
-        const stored = localStorage.getItem(key);
-        if (stored) {
-            try {
-                const decoded = base64.decode(stored);
-                const data = serializer.deserialize(decoded);
-                return new CollectionMetadata(collName, data, serializer, base64, dbName);
-            } catch (e) {
-                console.warn('CollectionMetadata corrupted, resetting:', e);
-            }
-        }
-        return new CollectionMetadata(collName, {}, serializer, base64, dbName);
-    }
-
-    // ---- Lifecycle ----
-
-    destroy() {
-        this._flushSync();
-        if (this._saveTimer) {
-            if (typeof window !== 'undefined' && window.cancelIdleCallback) {
-                window.cancelIdleCallback(this._saveTimer);
-            } else {
-                clearTimeout(this._saveTimer);
-            }
-            this._saveTimer = null;
-        }
-    }
-
-    clear() {
-        this.sizeKB = 0;
-        this.length = 0;
-        this.modifiedAt = Date.now();
-        this._docMeta.clear();
-        this._dirty = true;
-        this._flushSync();
+    /** Load from IDB with localStorage migration fallback (reads the record itself) */
+    static async loadAsync(dbName, collName, serializer, base64, idb) {
+        const record = idb ? await Database._readMeta(idb, `collmeta_${dbName}_${collName}`) : null;
+        return CollectionMetadata.fromRecord(collName, record, serializer, base64, dbName, idb);
     }
 }
 
-class DatabaseMetadata {
+class DatabaseMetadata extends _PersistedMeta {
     constructor(name, data = {}, serializer, base64, idb = null) {
+        super(serializer, base64, idb, `dbmeta_${name}`, `lacertadb_${name}_metadata`);
         this.name = name;
-        this._serializer = serializer;
-        this._base64 = base64;
-        this._idb = idb;
-        this._metaKey = `dbmeta_${name}`;
         if (!data || typeof data !== 'object') data = {};
         this.collections = data.collections || {};
         this.totalSizeKB = data.totalSizeKB || 0;
         this.totalLength = data.totalLength || 0;
         this.modifiedAt = data.modifiedAt || Date.now();
-
-        // Debounced persistence
-        this._dirty = false;
-        this._saveTimer = null;
     }
 
-    /** Set the IDB connection for persistence */
-    setIDB(idb) {
-        this._idb = idb;
+    _toStorable() {
+        return {
+            collections: this.collections,
+            totalSizeKB: this.totalSizeKB,
+            totalLength: this.totalLength,
+            modifiedAt: this.modifiedAt
+        };
+    }
+
+    static fromRecord(dbName, record, serializer, base64, idb) {
+        let hydrated = { data: null, legacyLsKey: null };
+        try {
+            hydrated = _PersistedMeta._hydrate(record, `lacertadb_${dbName}_metadata`, serializer, base64);
+        } catch (e) {
+            // Metadata is the collection catalogue: refuse to start from a blank
+            // one when a record exists but can't be read, or the next save would
+            // overwrite it.
+            throw new LacertaDBError('Database metadata is unreadable', 'METADATA_CORRUPT', e);
+        }
+        const data = hydrated.data && typeof hydrated.data === 'object' ? hydrated.data : {};
+        const meta = new DatabaseMetadata(dbName, data, serializer, base64, idb);
+        if (hydrated.legacyLsKey) {
+            meta._legacyLsKey = hydrated.legacyLsKey;
+            meta._scheduleSave();
+        }
+        return meta;
     }
 
     /** Async load: IDB first, localStorage migration fallback */
     static async loadAsync(dbName, serializer, base64, idb) {
-        const metaKey = `dbmeta_${dbName}`;
-
-        // Try IDB first
-        if (idb && idb.objectStoreNames.contains('__meta')) {
-            try {
-                const stored = await Database._readMeta(idb, metaKey);
-                if (stored && stored.data) {
-                    const decoded = base64.decode(stored.data);
-                    const data = serializer.deserialize(decoded);
-                    if (data && typeof data === 'object') {
-                        return new DatabaseMetadata(dbName, data, serializer, base64, idb);
-                    }
-                }
-            } catch (e) {
-                console.warn('DatabaseMetadata IDB load failed, trying localStorage:', e);
-            }
-        }
-
-        // Fallback: localStorage (for migration)
-        const lsKey = `lacertadb_${dbName}_metadata`;
-        const lsStored = localStorage.getItem(lsKey);
-        if (lsStored) {
-            try {
-                const decoded = base64.decode(lsStored);
-                const data = serializer.deserialize(decoded);
-                if (data && typeof data === 'object') {
-                    const meta = new DatabaseMetadata(dbName, data, serializer, base64, idb);
-                    // Migrate to IDB
-                    meta._dirty = true;
-                    meta._persistToStorage();
-                    localStorage.removeItem(lsKey);
-                    return meta;
-                }
-            } catch (e) {
-                console.error('Failed to load metadata from localStorage:', e);
-            }
-        }
-
-        return new DatabaseMetadata(dbName, {}, serializer, base64, idb);
-    }
-
-    static load(dbName, serializer, base64) {
-        // Synchronous fallback for backward compat
-        const key = `lacertadb_${dbName}_metadata`;
-        const stored = localStorage.getItem(key);
-        if (stored) {
-            try {
-                const decoded = base64.decode(stored);
-                const data = serializer.deserialize(decoded);
-                if (data && typeof data === 'object') {
-                    return new DatabaseMetadata(dbName, data, serializer, base64);
-                }
-            } catch (e) {
-                console.error('Failed to load metadata:', e);
-            }
-        }
-        return new DatabaseMetadata(dbName, {}, serializer, base64);
+        const record = idb ? await Database._readMeta(idb, `dbmeta_${dbName}`) : null;
+        return DatabaseMetadata.fromRecord(dbName, record, serializer, base64, idb);
     }
 
     setCollection(collectionMetadata) {
@@ -4074,198 +4666,62 @@ class DatabaseMetadata {
         }
         this.modifiedAt = Date.now();
     }
-
-    // ---- Debounced persistence ----
-
-    _scheduleSave() {
-        this._dirty = true;
-        if (this._saveTimer) return;
-
-        const save = () => {
-            this._saveTimer = null;
-            if (!this._dirty) return;
-            this._persistToStorage();
-        };
-
-        if (typeof window !== 'undefined' && window.requestIdleCallback) {
-            this._saveTimer = window.requestIdleCallback(save);
-        } else {
-            this._saveTimer = setTimeout(save, 300);
-        }
-    }
-
-    _flushSync() {
-        if (!this._dirty) return;
-        this._persistToStorage();
-    }
-
-    _persistToStorage() {
-        try {
-            const dataToStore = {
-                collections: this.collections,
-                totalSizeKB: this.totalSizeKB,
-                totalLength: this.totalLength,
-                modifiedAt: this.modifiedAt
-            };
-            const serializedData = this._serializer.serialize(dataToStore);
-            const encodedData = this._base64.encode(serializedData);
-
-            if (this._idb && this._idb.objectStoreNames.contains('__meta')) {
-                // Primary: async IDB write (non-blocking)
-                Database._writeMeta(this._idb, this._metaKey, { data: encodedData }).catch(e => {
-                    console.warn('DatabaseMetadata IDB save failed:', e);
-                });
-                this._dirty = false;
-            } else {
-                // Fallback: localStorage
-                const key = `lacertadb_${this.name}_metadata`;
-                localStorage.setItem(key, encodedData);
-                this._dirty = false;
-            }
-        } catch (e) {
-            if (e.name === 'QuotaExceededError') {
-                console.error('CRITICAL: Metadata save failed — quota exceeded for db:', this.name);
-                if (typeof window !== 'undefined') {
-                    window.dispatchEvent(new CustomEvent('lacertadb:quotaexceeded', { detail: { db: this.name } }));
-                }
-            } else {
-                console.error('Failed to save metadata:', e);
-            }
-        }
-    }
-
-    // Force immediate save (for critical operations like clearAll)
-    save() {
-        this._dirty = true;
-        this._flushSync();
-    }
-
-    // ---- Lifecycle ----
-
-    destroy() {
-        this._flushSync();
-        if (this._saveTimer) {
-            if (typeof window !== 'undefined' && window.cancelIdleCallback) {
-                window.cancelIdleCallback(this._saveTimer);
-            } else {
-                clearTimeout(this._saveTimer);
-            }
-            this._saveTimer = null;
-        }
-    }
 }
 
-class Settings {
+class Settings extends _PersistedMeta {
     constructor(dbName, data = {}, serializer, base64, idb = null) {
+        super(serializer, base64, idb, `settings_${dbName}`, `lacertadb_${dbName}_settings`);
         this.dbName = dbName;
-        this._serializer = serializer;
-        this._base64 = base64;
-        this._idb = idb;
-        this._metaKey = `settings_${dbName}`;
         this.sizeLimitKB = data.sizeLimitKB != null ? data.sizeLimitKB : Infinity;
         const defaultBuffer = this.sizeLimitKB === Infinity ? Infinity : this.sizeLimitKB * 0.8;
         this.bufferLimitKB = data.bufferLimitKB != null ? data.bufferLimitKB : defaultBuffer;
         this.freeSpaceEvery = this.sizeLimitKB === Infinity ? 0 : (data.freeSpaceEvery || 10000);
     }
 
-    /** Set the IDB connection for persistence */
-    setIDB(idb) {
-        this._idb = idb;
+    _toStorable() {
+        return {
+            sizeLimitKB: this.sizeLimitKB,
+            bufferLimitKB: this.bufferLimitKB,
+            freeSpaceEvery: this.freeSpaceEvery
+        };
+    }
+
+    static fromRecord(dbName, record, serializer, base64, idb) {
+        let hydrated = { data: null, legacyLsKey: null };
+        try {
+            hydrated = _PersistedMeta._hydrate(record, `lacertadb_${dbName}_settings`, serializer, base64);
+        } catch (e) {
+            console.warn('Settings are unreadable, using defaults:', e);
+        }
+        const settings = new Settings(dbName, hydrated.data || {}, serializer, base64, idb);
+        if (hydrated.legacyLsKey) {
+            settings._legacyLsKey = hydrated.legacyLsKey;
+            settings._scheduleSave();
+        }
+        return settings;
     }
 
     /** Async load: IDB first, localStorage migration fallback */
     static async loadAsync(dbName, serializer, base64, idb) {
-        const metaKey = `settings_${dbName}`;
-
-        // Try IDB first
-        if (idb && idb.objectStoreNames.contains('__meta')) {
-            try {
-                const stored = await Database._readMeta(idb, metaKey);
-                if (stored && stored.data) {
-                    const decoded = base64.decode(stored.data);
-                    const data = serializer.deserialize(decoded);
-                    return new Settings(dbName, data, serializer, base64, idb);
-                }
-            } catch (e) {
-                console.warn('Settings IDB load failed, trying localStorage:', e);
-            }
-        }
-
-        // Fallback: localStorage (for migration)
-        const lsKey = `lacertadb_${dbName}_settings`;
-        const lsStored = localStorage.getItem(lsKey);
-        if (lsStored) {
-            try {
-                const decoded = base64.decode(lsStored);
-                const data = serializer.deserialize(decoded);
-                const settings = new Settings(dbName, data, serializer, base64, idb);
-                // Migrate to IDB
-                settings.save();
-                localStorage.removeItem(lsKey);
-                return settings;
-            } catch (e) {
-                console.error('Failed to load settings from localStorage:', e);
-            }
-        }
-
-        return new Settings(dbName, {}, serializer, base64, idb);
+        const record = idb ? await Database._readMeta(idb, `settings_${dbName}`) : null;
+        return Settings.fromRecord(dbName, record, serializer, base64, idb);
     }
 
-    static load(dbName, serializer, base64) {
-        // Synchronous fallback for backward compat
-        const key = `lacertadb_${dbName}_settings`;
-        const stored = localStorage.getItem(key);
-        if (stored) {
-            try {
-                const decoded = base64.decode(stored);
-                const data = serializer.deserialize(decoded);
-                return new Settings(dbName, data, serializer, base64);
-            } catch (e) {
-                console.error('Failed to load settings:', e);
-            }
-        }
-        return new Settings(dbName, {}, serializer, base64);
-    }
-
-    save() {
-        try {
-            const dataToStore = {
-                sizeLimitKB: this.sizeLimitKB,
-                bufferLimitKB: this.bufferLimitKB,
-                freeSpaceEvery: this.freeSpaceEvery
-            };
-            const serializedData = this._serializer.serialize(dataToStore);
-            const encodedData = this._base64.encode(serializedData);
-
-            if (this._idb && this._idb.objectStoreNames.contains('__meta')) {
-                Database._writeMeta(this._idb, this._metaKey, { data: encodedData }).catch(e => {
-                    console.warn('Settings IDB save failed:', e);
-                });
-            } else {
-                const key = `lacertadb_${this.dbName}_settings`;
-                localStorage.setItem(key, encodedData);
-            }
-        } catch (e) {
-            if (e.name === 'QuotaExceededError') {
-                console.error('CRITICAL: Settings save failed — quota exceeded');
-                if (typeof window !== 'undefined') {
-                    window.dispatchEvent(new CustomEvent('lacertadb:quotaexceeded', { detail: { source: 'settings', db: this.dbName } }));
-                }
-            } else {
-                console.error('Settings save failed:', e);
-            }
-        }
-    }
-
+    /**
+     * @returns {Promise<void>}
+     */
     updateSettings(newSettings) {
-        Object.assign(this, newSettings);
+        const allowed = ['sizeLimitKB', 'bufferLimitKB', 'freeSpaceEvery'];
+        for (const key of allowed) {
+            if (newSettings[key] !== undefined) this[key] = newSettings[key];
+        }
         if (newSettings.sizeLimitKB !== undefined && newSettings.bufferLimitKB === undefined) {
             this.bufferLimitKB = this.sizeLimitKB === Infinity ? Infinity : this.sizeLimitKB * 0.8;
         }
         if (this.sizeLimitKB === Infinity) {
             this.freeSpaceEvery = 0;
         }
-        this.save();
+        return this.save();
     }
 }
 
@@ -4278,83 +4734,240 @@ class QueryEngine {
         // Path cache: avoids repeated path.split('.') allocations during scans
         this._pathCache = new Map();
 
-        // Pre-compiled Set cache for $in/$nin/$all operators.
+        // Pre-compiled Set cache for $in/$nin (primitive lists only).
         // Avoids rebuilding on every per-document call during a query scan.
         this._setCache = new WeakMap();
 
-        this.operators = {
-            '$eq': (a, b) => a === b,
-            '$ne': (a, b) => a !== b,
-            '$gt': (a, b) => a > b,
-            '$gte': (a, b) => a >= b,
-            '$lt': (a, b) => a < b,
-            '$lte': (a, b) => a <= b,
-            '$in': (a, b) => {
-                if (!Array.isArray(b)) return false;
-                let s = this._setCache.get(b);
-                if (!s) { s = new Set(b); this._setCache.set(b, s); }
-                return s.has(a);
-            },
-            '$nin': (a, b) => {
-                if (!Array.isArray(b)) return false;
-                let s = this._setCache.get(b);
-                if (!s) { s = new Set(b); this._setCache.set(b, s); }
-                return !s.has(a);
-            },
+        // Compiled RegExp cache for $regex string patterns
+        this._regexCache = new Map();
 
-            '$and': (doc, conditions) => conditions.every(cond => this.evaluate(doc, cond)),
-            '$or': (doc, conditions) => conditions.some(cond => this.evaluate(doc, cond)),
-            '$not': (doc, condition) => !this.evaluate(doc, condition),
-            '$nor': (doc, conditions) => !conditions.some(cond => this.evaluate(doc, cond)),
-
-            '$exists': (value, exists) => (value !== undefined) === exists,
-            '$type': (value, type) => typeof value === type,
-
-            '$all': (arr, values) => {
-                if (!Array.isArray(arr)) return false;
-                let s = this._setCache.get(arr);
-                if (!s) { s = new Set(arr); this._setCache.set(arr, s); }
-                return values.every(v => s.has(v));
-            },
-            '$elemMatch': (arr, condition) => Array.isArray(arr) && arr.some(elem => this.evaluate({ value: elem }, { value: condition })),
-            '$size': (arr, size) => Array.isArray(arr) && arr.length === size,
-
-            '$regex': (str, pattern) => {
-                if (typeof str !== 'string') return false;
-                try {
-                    const regex = new RegExp(pattern);
-                    return regex.test(str);
-                } catch {
-                    return false;
-                }
-            },
-            '$text': (str, search) => typeof str === 'string' && str.toLowerCase().includes(search.toLowerCase())
-        };
+        // Query-token cache for $search
+        this._searchTokens = new Map();
     }
 
+    /**
+     * Does `doc` satisfy `query`? Semantics follow MongoDB's query language:
+     *   { field: literal }            deep equality; an array field matches if it
+     *                                 contains the literal; null matches missing
+     *   { field: /re/ }               regular expression
+     *   { field: { $op: arg, ... } }  every operator must hold
+     *   { $and|$or|$nor: [...] }      logical combinators; { $not: {...} }
+     * Comparison operators only compare values of the same type.
+     */
     evaluate(doc, query) {
+        if (query === null || typeof query !== 'object') return true;
         for (const key in query) {
-            const value = query[key];
-            if (key.startsWith('$')) {
-                const operator = this.operators[key];
-                if (!operator || !operator(doc, value)) return false;
-            } else {
-                const fieldValue = this.getFieldValue(doc, key);
-                if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
-                    for (const op in value) {
-                        if (op.startsWith('$')) {
-                            const operatorFn = this.operators[op];
-                            if (!operatorFn || !operatorFn(fieldValue, value[op])) {
-                                return false;
-                            }
-                        }
-                    }
-                } else {
-                    if (fieldValue !== value) return false;
-                }
+            const cond = query[key];
+            if (key.charCodeAt(0) === 36) { // '$'
+                if (!this._logical(key, doc, cond)) return false;
+            } else if (!this._matchesCondition(this.getFieldValue(doc, key), cond)) {
+                return false;
             }
         }
         return true;
+    }
+
+    _logical(op, doc, cond) {
+        switch (op) {
+            case '$and': return Array.isArray(cond) && cond.every(c => this.evaluate(doc, c));
+            case '$or':  return Array.isArray(cond) && cond.some(c => this.evaluate(doc, c));
+            case '$nor': return Array.isArray(cond) && !cond.some(c => this.evaluate(doc, c));
+            case '$not': return !this.evaluate(doc, cond);
+            default:     return false; // unknown top-level operator matches nothing
+        }
+    }
+
+    /** Field-level condition: operator object, RegExp, or literal. */
+    _matchesCondition(value, cond) {
+        if (cond instanceof RegExp) return this._regexTest(value, cond);
+        if (_isPlainObject(cond)) {
+            const keys = Object.keys(cond);
+            if (keys.length > 0 && keys[0].charCodeAt(0) === 36) {
+                for (let i = 0; i < keys.length; i++) {
+                    const op = keys[i];
+                    if (op.charCodeAt(0) !== 36) continue;
+                    if (!this._applyOperator(op, value, cond[op], cond)) return false;
+                }
+                return true;
+            }
+            return this._equalsOrContains(value, cond); // literal sub-document: deep equality
+        }
+        return this._equalsOrContains(value, cond);
+    }
+
+    /** Literal match: deep equality, array-contains, and null-matches-missing. */
+    _equalsOrContains(value, literal) {
+        if (literal === null) {
+            return value === null || value === undefined || (Array.isArray(value) && value.some(v => v === null || v === undefined));
+        }
+        if (_deepEqual(value, literal)) return true;
+        if (Array.isArray(value) && !Array.isArray(literal)) {
+            for (let i = 0; i < value.length; i++) if (_deepEqual(value[i], literal)) return true;
+        }
+        return false;
+    }
+
+    _applyOperator(op, value, arg, cond) {
+        switch (op) {
+            case '$eq':  return this._equalsOrContains(value, arg);
+            case '$ne':  return !this._equalsOrContains(value, arg);
+            case '$gt':  return this._compareAny(value, arg, (a, b) => a > b);
+            case '$gte': return this._compareAny(value, arg, (a, b) => a >= b);
+            case '$lt':  return this._compareAny(value, arg, (a, b) => a < b);
+            case '$lte': return this._compareAny(value, arg, (a, b) => a <= b);
+            case '$in':  return this._inList(value, arg);
+            case '$nin': return !this._inList(value, arg);
+            case '$exists': return (value !== undefined) === !!arg;
+            case '$type': return this._typeMatch(value, arg);
+            case '$all':
+                return Array.isArray(value) && Array.isArray(arg) &&
+                    arg.every(x => value.some(v => _deepEqual(v, x)));
+            case '$elemMatch':
+                return Array.isArray(value) && value.some(el => this._elemMatch(el, arg));
+            case '$size': return Array.isArray(value) && value.length === arg;
+            case '$mod':
+                return Array.isArray(arg) && arg.length === 2 && typeof value === 'number' &&
+                    arg[0] !== 0 && value % arg[0] === arg[1];
+            case '$regex': {
+                const re = arg instanceof RegExp ? arg : this._compileRegex(arg, cond.$options);
+                return re ? this._regexTest(value, re) : false;
+            }
+            case '$options': return true; // consumed by $regex
+            case '$not': return !this._matchesCondition(value, arg);
+            case '$text': // case-insensitive substring
+                return typeof arg === 'string' && this._anyString(value, s => s.toLowerCase().includes(arg.toLowerCase()));
+            case '$search': // same tokenization as the text index: every query token must occur
+                return typeof arg === 'string' && this._anyString(value, s => this._searchMatch(s, arg));
+            case '$near': {
+                if (!arg || !_isGeoPoint(arg.coordinates)) return false;
+                const max = arg.maxDistance === undefined ? Infinity : arg.maxDistance;
+                return _isGeoPoint(value) && _haversineMeters(arg.coordinates, value) <= max;
+            }
+            case '$within':
+                return !!arg && _isGeoPoint(value) &&
+                    value.lat >= arg.minLat && value.lat <= arg.maxLat &&
+                    value.lng >= arg.minLng && value.lng <= arg.maxLng;
+            default:
+                return false; // unknown operator matches nothing
+        }
+    }
+
+    /** $elemMatch: a document filter for object elements, an operator object for scalars */
+    _elemMatch(element, cond) {
+        if (_isPlainObject(cond)) {
+            const keys = Object.keys(cond);
+            const hasField = keys.some(k => k.charCodeAt(0) !== 36);
+            if (hasField) return this.evaluate(element, cond);
+        }
+        return this._matchesCondition(element, cond);
+    }
+
+    _anyString(value, test) {
+        if (typeof value === 'string') return test(value);
+        if (Array.isArray(value)) return value.some(v => typeof v === 'string' && test(v));
+        return false;
+    }
+
+    _searchMatch(text, query) {
+        let queryTokens = this._searchTokens.get(query);
+        if (!queryTokens) {
+            queryTokens = TextIndex.tokenize(query);
+            if (this._searchTokens.size > 500) this._searchTokens.clear();
+            this._searchTokens.set(query, queryTokens);
+        }
+        if (queryTokens.length === 0) return false;
+        const have = new Set(TextIndex.tokenize(text));
+        return queryTokens.every(t => have.has(t));
+    }
+
+    /** Comparable "kind" for ordering operators; null means "never orders". */
+    _kind(v) {
+        switch (typeof v) {
+            case 'number': return v !== v ? null : 'number';
+            case 'bigint': return 'number';
+            case 'string': return 'string';
+            case 'boolean': return 'boolean';
+            case 'object': return v instanceof Date ? 'date' : null;
+            default: return null;
+        }
+    }
+
+    _compareOne(v, arg, cmp) {
+        const kv = this._kind(v);
+        if (kv === null || kv !== this._kind(arg)) return false;
+        if (kv === 'date') return cmp(v.getTime(), arg.getTime());
+        return cmp(v, arg);
+    }
+
+    _compareAny(value, arg, cmp) {
+        if (Array.isArray(value)) {
+            for (let i = 0; i < value.length; i++) if (this._compareOne(value[i], arg, cmp)) return true;
+            return false;
+        }
+        return this._compareOne(value, arg, cmp);
+    }
+
+    _inList(value, list) {
+        if (!Array.isArray(list)) return false;
+        let set = this._setCache.get(list);
+        if (set === undefined) {
+            const primitives = list.every(x => x === null || (typeof x !== 'object' && typeof x !== 'function'));
+            set = primitives ? new Set(list) : null;
+            this._setCache.set(list, set);
+        }
+        const one = (x) => {
+            if (set) {
+                if (set.has(x)) return true;                     // SameValueZero: NaN matches NaN
+                return x === undefined && set.has(null);         // null matches missing
+            }
+            for (let i = 0; i < list.length; i++) {
+                const y = list[i];
+                if (y instanceof RegExp ? this._regexTest(x, y) : this._equalsOrContains(x, y)) return true;
+            }
+            return false;
+        };
+        if (one(value)) return true;
+        if (Array.isArray(value)) {
+            for (let i = 0; i < value.length; i++) if (one(value[i])) return true;
+        }
+        return false;
+    }
+
+    _compileRegex(pattern, flags) {
+        if (typeof pattern !== 'string') return null;
+        const key = pattern + '\u0000' + (flags || '');
+        let re = this._regexCache.get(key);
+        if (re === undefined) {
+            try {
+                re = new RegExp(pattern, (flags || '').replace(/[gy]/g, ''));
+            } catch (e) {
+                re = null;
+            }
+            if (this._regexCache.size > 500) this._regexCache.clear();
+            this._regexCache.set(key, re);
+        }
+        return re;
+    }
+
+    _regexTest(value, re) {
+        if (re.global || re.sticky) re = new RegExp(re.source, re.flags.replace(/[gy]/g, ''));
+        return this._anyString(value, s => re.test(s));
+    }
+
+    _typeMatch(value, type) {
+        if (Array.isArray(type)) return type.some(t => this._typeMatch(value, t));
+        switch (type) {
+            case 'array': return Array.isArray(value);
+            case 'null': return value === null;
+            case 'undefined': return value === undefined;
+            case 'date': return value instanceof Date;
+            case 'regex': case 'regexp': return value instanceof RegExp;
+            case 'object': return _isPlainObject(value);
+            case 'int': case 'long': return typeof value === 'number' && Number.isInteger(value);
+            case 'double': return typeof value === 'number';
+            case 'bool': return typeof value === 'boolean';
+            default: return typeof value === type;
+        }
     }
 
     /** Pre-parse and cache a dot-path into an array of segments */
@@ -4422,13 +5035,13 @@ class AggregationPipeline {
                 return projected;
             }),
 
+            // Total order (same comparator as the B-tree): mixed types and
+            // missing values no longer compare as "equal", so results are stable.
             '$sort': (docs, sortSpec) => [...docs].sort((a, b) => {
                 for (const key in sortSpec) {
-                    const order = sortSpec[key];
-                    const aVal = queryEngine.getFieldValue(a, key);
-                    const bVal = queryEngine.getFieldValue(b, key);
-                    if (aVal < bVal) return -order;
-                    if (aVal > bVal) return order;
+                    const order = sortSpec[key] < 0 ? -1 : 1;
+                    const c = _btreeCmp(queryEngine.getFieldValue(a, key), queryEngine.getFieldValue(b, key));
+                    if (c !== 0) return c * order;
                 }
                 return 0;
             }),
@@ -4439,51 +5052,30 @@ class AggregationPipeline {
 
             '$group': (docs, groupSpec) => {
                 const groups = new Map();
-                const idField = groupSpec._id;
+                const idExpr = groupSpec._id === undefined ? null : groupSpec._id;
 
                 // Fast key generation: avoid recursive stableStringify for primitives/flat arrays
                 const fastKey = (val) => {
                     if (val === null || val === undefined) return '\x00null';
                     const t = typeof val;
                     if (t === 'string') return '\x01' + val;
-                    if (t === 'number' || t === 'boolean') return '\x02' + val;
-                    if (Array.isArray(val)) return '\x03[' + val.join(',') + ']';
+                    if (t === 'number' || t === 'boolean' || t === 'bigint') return '\x02' + val;
+                    if (val instanceof Date) return '\x05' + val.getTime();
+                    if (Array.isArray(val)) return '\x03[' + val.map(fastKey).join(',') + ']';
                     // Object key: sorted JSON (last resort)
                     const sorted = Object.keys(val).sort();
                     return '\x04{' + sorted.map(k => k + ':' + fastKey(val[k])).join(',') + '}';
                 };
 
-                // Helper: resolve $field references in an _id expression object
-                const resolveIdValue = (doc, idExpr) => {
-                    if (typeof idExpr === 'string' && idExpr.startsWith('$')) {
-                        return queryEngine.getFieldValue(doc, idExpr.substring(1));
-                    }
-                    if (idExpr !== null && typeof idExpr === 'object' && !Array.isArray(idExpr)) {
-                        const resolved = {};
-                        for (const key in idExpr) {
-                            resolved[key] = resolveIdValue(doc, idExpr[key]);
-                        }
-                        return resolved;
-                    }
-                    return idExpr;
-                };
-
                 for (const doc of docs) {
-                    let groupKey;
-                    if (typeof idField === 'string') {
-                        groupKey = idField.startsWith('$')
-                            ? queryEngine.getFieldValue(doc, idField.substring(1))
-                            : idField;
-                    } else if (idField !== null && typeof idField === 'object') {
-                        groupKey = fastKey(resolveIdValue(doc, idField));
-                    } else {
-                        groupKey = idField; // null or literal
+                    const idValue = this._evalExpr(doc, idExpr);
+                    const groupKey = fastKey(idValue);
+                    let group = groups.get(groupKey);
+                    if (!group) {
+                        group = { _id: idValue, docs: [] }; // the resolved value, not the mangled key
+                        groups.set(groupKey, group);
                     }
-
-                    if (!groups.has(groupKey)) {
-                        groups.set(groupKey, { _id: groupKey, docs: [] });
-                    }
-                    groups.get(groupKey).docs.push(doc);
+                    group.docs.push(doc);
                 }
 
                 const results = [];
@@ -4492,34 +5084,10 @@ class AggregationPipeline {
                     for (const fieldKey in groupSpec) {
                         if (fieldKey === '_id') continue;
                         const accumulator = groupSpec[fieldKey];
+                        if (!_isPlainObject(accumulator)) continue;
                         const op = Object.keys(accumulator)[0];
-                        const field = accumulator[op].toString().replace('$', '');
-
-                        switch(op) {
-                            case '$sum':
-                                result[fieldKey] = group.docs.reduce((sum, d) => sum + (queryEngine.getFieldValue(d, field) || 0), 0);
-                                break;
-                            case '$avg': {
-                                const sum = group.docs.reduce((s, d) => s + (queryEngine.getFieldValue(d, field) || 0), 0);
-                                result[fieldKey] = sum / group.docs.length;
-                                break;
-                            }
-                            case '$count':
-                                result[fieldKey] = group.docs.length;
-                                break;
-                            case '$max':
-                                result[fieldKey] = group.docs.reduce((max, d) => {
-                                    const v = queryEngine.getFieldValue(d, field);
-                                    return v !== undefined && (max === undefined || v > max) ? v : max;
-                                }, undefined);
-                                break;
-                            case '$min':
-                                result[fieldKey] = group.docs.reduce((min, d) => {
-                                    const v = queryEngine.getFieldValue(d, field);
-                                    return v !== undefined && (min === undefined || v < min) ? v : min;
-                                }, undefined);
-                                break;
-                        }
+                        const expr = accumulator[op];
+                        result[fieldKey] = this._accumulate(op, expr, group.docs);
                     }
                     results.push(result);
                 }
@@ -4527,63 +5095,145 @@ class AggregationPipeline {
             },
 
             '$lookup': async (docs, lookupSpec, db) => {
-                // Collect unique localField values to avoid loading the entire foreign collection
-                const localValues = new Set();
+                // Collect the local values (array fields contribute each element)
+                const localValues = [];
+                const seen = new Set();
+                const addLocal = v => {
+                    if (v === undefined || v === null) return;
+                    const key = typeof v === 'object' ? null : v;
+                    if (key !== null) {
+                        if (seen.has(key)) return;
+                        seen.add(key);
+                    }
+                    localValues.push(v);
+                };
                 for (const doc of docs) {
                     const val = queryEngine.getFieldValue(doc, lookupSpec.localField);
-                    if (val !== undefined && val !== null) localValues.add(val);
+                    if (Array.isArray(val)) val.forEach(addLocal); else addLocal(val);
                 }
 
                 const foreignCollection = await db.getCollection(lookupSpec.from);
-                const foreignMap = new Map();
+                const foreignMap = new Map(); // primitive foreign value → docs
+                const foreignObjects = [];    // [value, docs] for non-primitive foreign values
 
-                if (localValues.size > 0) {
-                    // Try to use an index on the foreign field for selective fetch
-                    const foreignIndexes = foreignCollection._indexManager.indexes;
-                    let usedIndex = false;
-
-                    for (const [indexName, index] of foreignIndexes) {
-                        if (index.fieldPath === lookupSpec.foreignField) {
-                            // Use $in query via the index
-                            const docIds = await foreignCollection._indexManager.query(
-                                indexName, { $in: Array.from(localValues) }
-                            );
-                            const fetchedDocs = await Promise.all(
-                                docIds.map(id => foreignCollection.get(id).catch(() => null))
-                            );
-                            for (const doc of fetchedDocs) {
-                                if (!doc) continue;
-                                const key = queryEngine.getFieldValue(doc, lookupSpec.foreignField);
-                                if (!foreignMap.has(key)) foreignMap.set(key, []);
-                                foreignMap.get(key).push(doc);
-                            }
-                            usedIndex = true;
-                            break;
-                        }
-                    }
-
-                    if (!usedIndex) {
-                        // Fallback: query with filter (still avoids loading ALL docs into memory)
-                        const foreignDocs = await foreignCollection.query({
-                            [lookupSpec.foreignField]: { $in: Array.from(localValues) }
-                        });
-                        for (const doc of foreignDocs) {
-                            const key = queryEngine.getFieldValue(doc, lookupSpec.foreignField);
+                if (localValues.length > 0) {
+                    // query() picks a usable index on the foreign field itself
+                    const foreignDocs = await foreignCollection.query({
+                        [lookupSpec.foreignField]: { $in: localValues }
+                    });
+                    const register = (key, doc) => {
+                        if (key === undefined || key === null) return;
+                        if (typeof key === 'object') {
+                            let entry = foreignObjects.find(e => _deepEqual(e[0], key));
+                            if (!entry) { entry = [key, []]; foreignObjects.push(entry); }
+                            entry[1].push(doc);
+                        } else {
                             if (!foreignMap.has(key)) foreignMap.set(key, []);
                             foreignMap.get(key).push(doc);
                         }
+                    };
+                    for (const doc of foreignDocs) {
+                        const key = queryEngine.getFieldValue(doc, lookupSpec.foreignField);
+                        if (Array.isArray(key)) key.forEach(k => register(k, doc)); else register(key, doc);
                     }
                 }
 
+                const lookupOne = v => {
+                    if (v === undefined || v === null) return [];
+                    if (typeof v === 'object') {
+                        const entry = foreignObjects.find(e => _deepEqual(e[0], v));
+                        return entry ? entry[1] : [];
+                    }
+                    return foreignMap.get(v) || [];
+                };
+
                 return docs.map(doc => {
                     const localValue = queryEngine.getFieldValue(doc, lookupSpec.localField);
-                    return {
-                        ...doc,
-                        [lookupSpec.as]: foreignMap.get(localValue) || []
-                    };
+                    let matches;
+                    if (Array.isArray(localValue)) {
+                        matches = [];
+                        const ids = new Set();
+                        for (const v of localValue) {
+                            for (const m of lookupOne(v)) {
+                                if (!ids.has(m._id)) { ids.add(m._id); matches.push(m); }
+                            }
+                        }
+                    } else {
+                        matches = lookupOne(localValue).slice();
+                    }
+                    return { ...doc, [lookupSpec.as]: matches };
                 });
             }
         };
+    }
+
+    /**
+     * Evaluate a (small) aggregation expression against a document:
+     *   '$field.path'  → field value
+     *   literal        → itself (numbers, strings, booleans, null)
+     *   { k: expr }    → object with each value evaluated (for compound _id)
+     *   [expr, ...]    → array of evaluated members
+     */
+    _evalExpr(doc, expr) {
+        if (typeof expr === 'string') {
+            return expr.charCodeAt(0) === 36 ? queryEngine.getFieldValue(doc, expr.substring(1)) : expr;
+        }
+        if (Array.isArray(expr)) return expr.map(e => this._evalExpr(doc, e));
+        if (_isPlainObject(expr)) {
+            const out = {};
+            for (const k in expr) out[k] = this._evalExpr(doc, expr[k]);
+            return out;
+        }
+        return expr;
+    }
+
+    _accumulate(op, expr, docs) {
+        const values = () => docs.map(d => this._evalExpr(d, expr));
+        switch (op) {
+            case '$sum': {
+                let sum = 0;
+                for (const d of docs) {
+                    const v = this._evalExpr(d, expr);
+                    if (typeof v === 'number' && v === v) sum += v; // non-numeric values are ignored, like MongoDB
+                }
+                return sum;
+            }
+            case '$avg': {
+                let sum = 0, n = 0;
+                for (const d of docs) {
+                    const v = this._evalExpr(d, expr);
+                    if (typeof v === 'number' && v === v) { sum += v; n++; }
+                }
+                return n === 0 ? null : sum / n;
+            }
+            case '$count': return docs.length;
+            case '$max': {
+                let best;
+                for (const v of values()) {
+                    if (v === undefined || v === null) continue;
+                    if (best === undefined || _btreeCmp(v, best) > 0) best = v;
+                }
+                return best === undefined ? null : best;
+            }
+            case '$min': {
+                let best;
+                for (const v of values()) {
+                    if (v === undefined || v === null) continue;
+                    if (best === undefined || _btreeCmp(v, best) < 0) best = v;
+                }
+                return best === undefined ? null : best;
+            }
+            case '$first': return docs.length ? this._evalExpr(docs[0], expr) : null;
+            case '$last': return docs.length ? this._evalExpr(docs[docs.length - 1], expr) : null;
+            case '$push': return values();
+            case '$addToSet': {
+                const out = [];
+                for (const v of values()) if (!out.some(x => _deepEqual(x, v))) out.push(v);
+                return out;
+            }
+            default:
+                throw new LacertaDBError(`Unknown accumulator: ${op}`, 'UNKNOWN_ACCUMULATOR');
+        }
     }
 
     async execute(docs, pipeline, db) {
@@ -4594,7 +5244,7 @@ class AggregationPipeline {
             const stageFunction = this.stages[stageName];
 
             if (!stageFunction) {
-                throw new Error(`Unknown aggregation stage: ${stageName}`);
+                throw new LacertaDBError(`Unknown aggregation stage: ${stageName}`, 'UNKNOWN_STAGE');
             }
 
             if (stageName === '$lookup') {
@@ -4820,64 +5470,22 @@ class PerformanceMonitor {
 // ========================
 
 /**
- * MurmurHash3 (32-bit) for fast, deterministic cache key generation.
- * Produces a numeric hash from a string — avoids JSON.stringify + sort overhead.
- * @param {string} str
- * @param {number} [seed=0]
- * @returns {number}
- */
-function _murmurHash3(str, seed = 0) {
-    let h = seed | 0;
-    const len = str.length;
-    const nblocks = len >>> 2;
-
-    for (let i = 0; i < nblocks; i++) {
-        const i4 = i << 2;
-        let k = (str.charCodeAt(i4) & 0xffff) |
-            ((str.charCodeAt(i4 + 1) & 0xffff) << 8) |
-            ((str.charCodeAt(i4 + 2) & 0xffff) << 16) |
-            ((str.charCodeAt(i4 + 3) & 0xffff) << 24);
-
-        k = Math.imul(k, 0xcc9e2d51);
-        k = (k << 15) | (k >>> 17);
-        k = Math.imul(k, 0x1b873593);
-
-        h ^= k;
-        h = (h << 13) | (h >>> 19);
-        h = Math.imul(h, 5) + 0xe6546b64 | 0;
-    }
-
-    let k = 0;
-    const tail = nblocks << 2;
-    switch (len & 3) {
-        case 3: k ^= (str.charCodeAt(tail + 2) & 0xffff) << 16;
-        case 2: k ^= (str.charCodeAt(tail + 1) & 0xffff) << 8;
-        case 1:
-            k ^= str.charCodeAt(tail) & 0xffff;
-            k = Math.imul(k, 0xcc9e2d51);
-            k = (k << 15) | (k >>> 17);
-            k = Math.imul(k, 0x1b873593);
-            h ^= k;
-    }
-
-    h ^= len;
-    h ^= h >>> 16;
-    h = Math.imul(h, 0x85ebca6b);
-    h ^= h >>> 13;
-    h = Math.imul(h, 0xc2b2ae35);
-    h ^= h >>> 16;
-    return h >>> 0;
-}
-
-/**
- * Generate a deterministic cache key from query filter + options.
- * Uses sorted-keys JSON serialization hashed via MurmurHash3 for speed.
+ * Deterministic cache key for a query (filter + options). The key is the
+ * canonical string itself rather than a 32-bit hash of it: a hash collision
+ * would hand one query another query's cached results.
  * @param {object} filter
  * @param {object} options
- * @returns {number}
+ * @returns {string}
  */
 function _stableCacheKey(filter, options) {
     const replacer = (_, v) => {
+        if (v === undefined) return '\u0000undefined';
+        if (typeof v === 'number') return v !== v ? '\u0000NaN' : (v === Infinity ? '\u0000Inf' : (v === -Infinity ? '\u0000-Inf' : v));
+        if (typeof v === 'bigint') return '\u0000n' + v.toString();
+        if (v instanceof RegExp) return '\u0000re/' + v.source + '/' + v.flags;
+        if (v instanceof Map) return { '\u0000map': Array.from(v.entries()) };
+        if (v instanceof Set) return { '\u0000set': Array.from(v) };
+        if (ArrayBuffer.isView(v)) return { '\u0000bin': Array.from(v) };
         if (v && typeof v === 'object' && !Array.isArray(v)) {
             const sorted = {};
             for (const k of Object.keys(v).sort()) sorted[k] = v[k];
@@ -4885,8 +5493,7 @@ function _stableCacheKey(filter, options) {
         }
         return v;
     };
-    const str = JSON.stringify({ f: filter, o: options }, replacer);
-    return _murmurHash3(str);
+    return JSON.stringify({ f: filter, o: options }, replacer);
 }
 
 // ========================
@@ -4927,6 +5534,8 @@ class Collection {
 
         this._performanceMonitor = database.performanceMonitor;
         this._initialized = false;
+        this._initPromise = null;
+        this._freeing = null;
     }
 
     /**
@@ -4948,35 +5557,121 @@ class Collection {
         return this._initialized;
     }
 
-    async init() {
-        if (this._initialized) return this;
+    /**
+     * Initialize once. Concurrent callers share the same in-flight promise, so
+     * five components asking for the collection at mount time cost one init.
+     * @returns {Promise<Collection>}
+     */
+    init() {
+        if (this._initialized) return Promise.resolve(this);
+        if (!this._initPromise) {
+            this._initPromise = this._init().then(() => {
+                this._initialized = true;
+                return this;
+            }, e => {
+                this._initPromise = null;
+                throw e;
+            });
+        }
+        return this._initPromise;
+    }
 
+    async _init() {
         // Use the parent Database's consolidated IDB connection
         await this.database._ensureStore(this._storeName);
 
-        // Load per-collection metadata from IDB (with localStorage migration fallback)
-        this._metadata = await CollectionMetadata.loadAsync(
-            this.database.name, this.name, this._serializer, this._base64, this._db
+        // One __meta transaction: collection metadata + index definitions + every
+        // persisted index blob of this collection.
+        const dbName = this.database.name;
+        const [collRecord, idxRecord, blobs] = await Database._metaRead(this._db, [
+            { key: `collmeta_${dbName}_${this.name}` },
+            { key: `idxmeta_${dbName}_${this.name}` },
+            { range: IndexManager.blobRange(dbName, this.name) }
+        ]);
+
+        this._metadata = CollectionMetadata.fromRecord(
+            this.name, collRecord, this._serializer, this._base64, dbName, this._db
         );
 
-        await this._indexManager.loadIndexMetadata();
+        // Index definitions load now; their data restores (or rebuilds) in the
+        // background. Queries scan until an index is ready.
+        await this._indexManager.loadIndexMetadata({ definitions: idxRecord, blobs: blobs || [] });
 
         // Apply any indexes that were registered before init()
         if (this._pendingIndexes.length > 0) {
-            for (const { fieldPath, options } of this._pendingIndexes) {
+            const pending = this._pendingIndexes;
+            this._pendingIndexes = [];
+            for (const { fieldPath, options } of pending) {
                 if (!this._indexManager.indexes.has(options.name || fieldPath)) {
-                    await this._indexManager.createIndex(fieldPath, options).catch(() => {});
+                    await this._indexManager.defineIndex(fieldPath, options).catch(() => {});
                 }
             }
-            this._pendingIndexes = [];
         }
 
         if (this._settings.freeSpaceEvery > 0 && this._settings.sizeLimitKB !== Infinity) {
-            this._cleanupInterval = setInterval(() => this._freeSpace(), this._settings.freeSpaceEvery);
+            this._cleanupInterval = setInterval(() => this._freeSpace().catch(() => {}), this._settings.freeSpaceEvery);
         }
+    }
 
-        this._initialized = true;
-        return this;
+    /** Wait for init and for the database connection to be open. */
+    async _ready() {
+        if (!this._initialized) await this.init();
+        if (!this.database._db) await this.database._ensureOpen();
+    }
+
+    /**
+     * Resolves once every index of this collection has finished restoring or
+     * rebuilding. Not required before querying — queries fall back to a scan.
+     */
+    indexesReady() {
+        return this._indexManager.ready();
+    }
+
+    /**
+     * What a read returns to the caller. Results are also held in the
+     * document/query caches; handing out the cached object itself means a
+     * caller's mutation silently corrupts every later read (and the old-value
+     * side of the next index update). Cloning is the default; opt out with
+     * `new LacertaDB({ cloneResults: false })` or per database.
+     */
+    _out(value) {
+        if (!this.database._cloneResults || value === null || typeof value !== 'object') return value;
+        if (typeof structuredClone === 'function') {
+            try { return structuredClone(value); } catch (e) { /* fall through */ }
+        }
+        return this._serializer.deserialize(this._serializer.serialize(value));
+    }
+
+    /**
+     * Split user input into the id/meta the library manages and the data it
+     * stores. `_id` in the input names the document (like MongoDB); the other
+     * reserved keys are honoured only when `preserveMeta` is set (import/restore).
+     */
+    static _splitInput(input, preserveMeta = false) {
+        if (input === null || typeof input !== 'object' || Array.isArray(input)) {
+            throw new LacertaDBError('Document data must be an object', 'INVALID_DOCUMENT');
+        }
+        let meta = null;
+        let data = input;
+        for (let i = 0; i < _RESERVED_DOC_KEYS.length; i++) {
+            if (Object.prototype.hasOwnProperty.call(input, _RESERVED_DOC_KEYS[i])) {
+                if (data === input) data = { ...input };
+                meta = meta || {};
+                meta[_RESERVED_DOC_KEYS[i]] = input[_RESERVED_DOC_KEYS[i]];
+                delete data[_RESERVED_DOC_KEYS[i]];
+            }
+        }
+        const out = { data, id: undefined, created: undefined, modified: undefined, permanent: undefined, attachments: undefined };
+        if (meta) {
+            if (typeof meta._id === 'string' && meta._id.length > 0) out.id = meta._id;
+            if (preserveMeta) {
+                if (typeof meta._created === 'number') out.created = meta._created;
+                if (typeof meta._modified === 'number') out.modified = meta._modified;
+                if (typeof meta._permanent === 'boolean') out.permanent = meta._permanent;
+                if (Array.isArray(meta._attachments)) out.attachments = meta._attachments;
+            }
+        }
+        return out;
     }
 
     // Index methods
@@ -4986,10 +5681,12 @@ class Collection {
             this._pendingIndexes.push({ fieldPath, options });
             return options.name || fieldPath;
         }
+        await this._ready();
         return await this._indexManager.createIndex(fieldPath, options);
     }
 
     async dropIndex(indexName) {
+        await this._ready();
         return this._indexManager.dropIndex(indexName);
     }
 
@@ -4998,6 +5695,7 @@ class Collection {
     }
 
     async verifyIndexes() {
+        await this._ready();
         return await this._indexManager.verifyIndexes();
     }
 
@@ -5006,7 +5704,7 @@ class Collection {
     }
 
     async add(documentData, options = {}) {
-        if (!this._initialized) await this.init();
+        await this._ready();
 
         if (options.encrypted && !this.database.isEncrypted) {
             throw new LacertaDBError(
@@ -5017,10 +5715,14 @@ class Collection {
 
         await this._trigger('beforeAdd', documentData);
 
-        const doc = new Document({data: documentData, _id: options.id}, {
+        const input = Collection._splitInput(documentData);
+        const doc = new Document({data: input.data, _id: options.id || input.id}, {
             compressed: options.compressed || false,
             permanent: options.permanent || false
         }, this._serializer);
+
+        const violation = await this._indexManager.checkUnique(doc._id, doc.data);
+        if (violation) throw new LacertaDBError(violation, 'UNIQUE_CONSTRAINT_VIOLATION');
 
         const attachments = options.attachments;
         if (attachments && attachments.length > 0) {
@@ -5040,7 +5742,7 @@ class Collection {
         await this._indexManager.updateIndexForDocument(doc._id, null, fullDoc);
 
         const sizeKB = dbOutput.packedData.byteLength / 1024;
-        this._metadata.addDocument(doc._id, sizeKB, doc._permanent, doc._attachments.length);
+        this._metadata.addDocument(doc._id, sizeKB);
         this.database.metadata.setCollection(this._metadata);
 
         await this._checkSpaceLimit();
@@ -5051,12 +5753,12 @@ class Collection {
     }
 
     async get(docId, options = {}) {
-        if (!this._initialized) await this.init();
+        await this._ready();
 
         // Document-level cache: return immediately if cached (skips IDB + deserialize)
         if (!options.includeAttachments) {
             const cached = this._docCache.get(docId);
-            if (cached) return cached;
+            if (cached) return this._out(cached);
         }
 
         const stored = await this._indexedDB.get(this._db, this._storeName, docId);
@@ -5082,15 +5784,68 @@ class Collection {
         // Populate document cache (skip if attachments were included — those are transient)
         if (!options.includeAttachments) {
             this._docCache.set(docId, output);
+            return this._out(output);
         }
         return output;
     }
 
+    /**
+     * Fetch many documents by id in ONE read transaction (cache hits are not
+     * re-read). Missing or unreadable ids are omitted. Used by indexed queries
+     * instead of one get() — and one transaction — per result.
+     * @param {Array<string>} docIds
+     * @returns {Promise<Array<object>>}
+     */
+    async _getMany(docIds) {
+        await this._ready();
+        const out = new Array(docIds.length);
+        const missing = [];
+        for (let i = 0; i < docIds.length; i++) {
+            const cached = this._docCache.get(docIds[i]);
+            if (cached) out[i] = cached;
+            else missing.push(i);
+        }
+
+        if (missing.length > 0) {
+            const records = await this._indexedDB.performTransaction(this._db, [this._storeName], 'readonly', tx => {
+                const store = tx.objectStore(this._storeName);
+                return Promise.all(missing.map(i => this._indexedDB._promisifyRequest(() => store.get(docIds[i]))));
+            });
+
+            const hasGetHook = (this._events.get('afterGet') || []).length > 0;
+            const unpacked = await Promise.all(records.map(async (stored, k) => {
+                if (!stored) return null;
+                try {
+                    const doc = new Document(stored, {
+                        encrypted: stored._encrypted,
+                        compressed: stored._compressed
+                    }, this._serializer);
+                    if (stored.packedData) await doc.unpack(this.database.encryption);
+                    return doc;
+                } catch (error) {
+                    console.error(`Failed to unpack document ${docIds[missing[k]]}:`, error);
+                    return null;
+                }
+            }));
+
+            for (let k = 0; k < unpacked.length; k++) {
+                const doc = unpacked[k];
+                if (!doc) continue;
+                if (hasGetHook) await this._trigger('afterGet', doc);
+                const output = doc.objectOutput();
+                this._docCache.set(docIds[missing[k]], output);
+                out[missing[k]] = output;
+            }
+        }
+
+        return out.filter(Boolean);
+    }
+
     async getAll(options = {}) {
-        if (!this._initialized) await this.init();
+        await this._ready();
 
         const stored = await this._indexedDB.getAll(this._db, this._storeName, undefined, options.limit);
-        // Filter out persisted index entries (reserved _id prefix)
+        // Filter out legacy persisted index entries (reserved _id prefix)
         const userDocs = stored.filter(d => !(typeof d._id === 'string' && d._id.startsWith(IndexManager.IDX_PREFIX)));
         return Promise.all(userDocs.map(async docData => {
             try {
@@ -5110,7 +5865,7 @@ class Collection {
     }
 
     async update(docId, updates, options = {}) {
-        if (!this._initialized) await this.init();
+        await this._ready();
 
         await this._trigger('beforeUpdate', {docId, updates});
 
@@ -5126,7 +5881,11 @@ class Collection {
         if (stored.packedData) await existingDoc.unpack(this.database.encryption);
 
         const oldDocOutput = existingDoc.objectOutput();
-        const updatedData = {...existingDoc.data, ...updates};
+        const oldSizeKB = stored.packedData ? stored.packedData.byteLength / 1024 : 0;
+        const updatedData = {...existingDoc.data, ...Collection._splitInput(updates).data};
+
+        const violation = await this._indexManager.checkUnique(docId, updatedData);
+        if (violation) throw new LacertaDBError(violation, 'UNIQUE_CONSTRAINT_VIOLATION');
 
         const doc = new Document({
             _id: docId,
@@ -5159,7 +5918,7 @@ class Collection {
         await this._indexManager.updateIndexForDocument(doc._id, oldDocOutput, newDocOutput);
 
         const sizeKB = dbOutput.packedData.byteLength / 1024;
-        this._metadata.updateDocument(doc._id, sizeKB, doc._permanent, doc._attachments.length);
+        this._metadata.updateDocument(doc._id, oldSizeKB, sizeKB);
         this.database.metadata.setCollection(this._metadata);
 
         await this._trigger('afterUpdate', doc);
@@ -5177,7 +5936,7 @@ class Collection {
      * @returns {Promise<string>} Document ID
      */
     async upsert(docId, data, options = {}) {
-        if (!this._initialized) await this.init();
+        await this._ready();
 
         const existing = await this._indexedDB.get(this._db, this._storeName, docId);
         if (existing) {
@@ -5187,7 +5946,7 @@ class Collection {
     }
 
     async delete(docId, options = {}) {
-        if (!this._initialized) await this.init();
+        await this._ready();
 
         await this._trigger('beforeDelete', docId);
 
@@ -5231,61 +5990,70 @@ class Collection {
             await this._opfs.deleteAttachments(this.database.name, this.name, docId);
         }
 
-        this._metadata.removeDocument(docId);
+        this._metadata.removeDocument(docId, stored.packedData ? stored.packedData.byteLength / 1024 : 0);
         this.database.metadata.setCollection(this._metadata);
 
         await this._trigger('afterDelete', docId);
         this._cacheGeneration++;
         this._docCache.delete(docId);
-    }    async query(filter = {}, options = {}) {
-        if (!this._initialized) await this.init();
+    }
+
+    async query(filter = {}, options = {}) {
+        await this._ready();
 
         const startTime = performance.now();
 
-        const cacheKey = _stableCacheKey(filter, options) ^ (this._cacheGeneration * 2654435761);
+        const cacheKey = this._cacheGeneration + '\u0000' + _stableCacheKey(filter, options);
         const cached = this._cacheStrategy.get(cacheKey);
 
         if (cached) {
             if (this._performanceMonitor) this._performanceMonitor.recordCacheHit();
-            return cached;
+            return this._out(cached);
         }
         if (this._performanceMonitor) this._performanceMonitor.recordCacheMiss();
 
         let results;
         let usedIndex = false;
 
-        // --- Index selection: pick the most selective matching index ---
+        // --- Index selection: the most selective index that can answer one
+        // of the filter's field conditions. 'ready' indexes qualify;
+        // 'restoring' ones are awaited (a decode); 'rebuilding' ones are
+        // skipped — a scan is cheaper than waiting. An index only produces
+        // CANDIDATES: the full filter is re-applied to what it returns, so an
+        // operator the index can't express never changes the result.
         let bestIndex = null;
         let bestSize = Infinity;
 
         for (const [indexName, index] of this._indexManager.indexes) {
-            const fieldValue = filter[index.fieldPath];
-            if (fieldValue !== undefined) {
-                const indexData = this._indexManager._indexData.get(indexName);
-                const size = indexData ? (indexData.size || 0) : Infinity;
-                if (size < bestSize) {
-                    bestSize = size;
-                    bestIndex = { indexName, fieldValue };
-                }
+            const state = this._indexManager.state(indexName);
+            if (state !== 'ready' && state !== 'restoring') continue;
+            if (!Object.prototype.hasOwnProperty.call(filter, index.fieldPath)) continue;
+            const usable = this._indexManager.usablePredicate(indexName, filter[index.fieldPath]);
+            if (!usable) continue;
+
+            const indexData = this._indexManager._indexData.get(indexName);
+            // A restoring index has no size yet: eligible, but any ready index wins
+            const size = indexData ? (indexData.size || 0) : Number.MAX_SAFE_INTEGER;
+            if (size < bestSize) {
+                bestSize = size;
+                bestIndex = { indexName, fieldPath: index.fieldPath, ...usable };
             }
         }
 
         if (bestIndex) {
-            const docIds = await this._indexManager.query(bestIndex.indexName, bestIndex.fieldValue);
-            results = await Promise.all(
-                docIds.map(id => this.get(id).catch(() => null))
-            );
-            results = results.filter(Boolean);
+            const docIds = await this._indexManager.query(bestIndex.indexName, bestIndex.predicate);
+            const candidates = await this._getMany(docIds);
 
-            // Apply remaining filter fields the index didn't cover
-            const remainingFilter = {};
-            const indexedField = this._indexManager.indexes.get(bestIndex.indexName).fieldPath;
-            for (const key in filter) {
-                if (key !== indexedField) remainingFilter[key] = filter[key];
+            // Re-apply the filter to the candidates — minus the condition the
+            // index answered exactly.
+            let residual = filter;
+            if (bestIndex.exact) {
+                residual = {};
+                for (const key in filter) if (key !== bestIndex.fieldPath) residual[key] = filter[key];
             }
-            if (Object.keys(remainingFilter).length > 0) {
-                results = results.filter(doc => queryEngine.evaluate(doc, remainingFilter));
-            }
+            results = Object.keys(residual).length > 0
+                ? candidates.filter(doc => queryEngine.evaluate(doc, residual))
+                : candidates;
             usedIndex = true;
         }
 
@@ -5299,6 +6067,23 @@ class Collection {
                 hasFilter ? filter : null,
                 target
             );
+
+            // A $near predicate answered by a scan is still ordered by distance,
+            // as it would be through a geo index.
+            if (hasFilter && !options.sort) {
+                for (const key in filter) {
+                    const cond = filter[key];
+                    if (_isPlainObject(cond) && cond.$near && _isGeoPoint(cond.$near.coordinates)) {
+                        const center = cond.$near.coordinates;
+                        const dist = doc => {
+                            const v = queryEngine.getFieldValue(doc, key);
+                            return _isGeoPoint(v) ? _haversineMeters(center, v) : Infinity;
+                        };
+                        results = results.map(d => [dist(d), d]).sort((a, b) => a[0] - b[0]).map(x => x[1]);
+                        break;
+                    }
+                }
+            }
         }
 
         if (options.sort) results = aggregationPipeline.stages.$sort(results, options.sort);
@@ -5315,13 +6100,14 @@ class Collection {
 
         this._cacheStrategy.set(cacheKey, results);
 
-        return results;
+        return this._out(results);
     }
 
     /**
-     * Cursor-based scan: fetches documents in batches, deserializes and
-     * evaluates filter per-batch, stops early when target count is reached.
-     * Avoids loading + deserializing the entire collection for selective queries.
+     * Cursor-based scan: fetches documents in batches, deserializes each batch
+     * concurrently, evaluates the filter, and stops early when the target
+     * count is reached. Avoids loading + deserializing the entire collection
+     * for selective queries.
      *
      * @param {object|null} filter - Query filter, or null for all docs
      * @param {number} target - Stop after collecting this many matches (Infinity = no limit)
@@ -5331,6 +6117,7 @@ class Collection {
         const results = [];
         let lastKey = null;
         const batchSize = 200;
+        const encryption = this.database.encryption;
 
         while (true) {
             const batch = await this._indexedDB.getBatch(
@@ -5338,15 +6125,14 @@ class Collection {
             );
 
             if (batch.length === 0) break;
+            lastKey = batch[batch.length - 1]._id;
 
-            for (const docData of batch) {
-                lastKey = docData._id;
-
-                // Skip persisted index entries
+            // Decrypt/decompress the batch concurrently instead of one awaited unpack per document
+            const outputs = await Promise.all(batch.map(async docData => {
+                // Skip legacy persisted index entries
                 if (typeof docData._id === 'string' && docData._id.startsWith(IndexManager.IDX_PREFIX)) {
-                    continue;
+                    return null;
                 }
-
                 try {
                     const doc = new Document(docData, {
                         encrypted: docData._encrypted,
@@ -5354,19 +6140,23 @@ class Collection {
                     }, this._serializer);
 
                     if (docData.packedData) {
-                        await doc.unpack(this.database.encryption);
+                        await doc.unpack(encryption);
                     }
-
-                    const output = doc.objectOutput();
-
-                    if (!filter || queryEngine.evaluate(output, filter)) {
-                        results.push(output);
-                        this._docCache.set(docData._id, output);
-
-                        if (results.length >= target) return results;
-                    }
+                    return doc.objectOutput();
                 } catch (error) {
                     console.error(`Failed to unpack document ${docData._id}:`, error);
+                    return null;
+                }
+            }));
+
+            for (let i = 0; i < outputs.length; i++) {
+                const output = outputs[i];
+                if (!output) continue;
+                if (!filter || queryEngine.evaluate(output, filter)) {
+                    results.push(output);
+                    this._docCache.set(batch[i]._id, output);
+
+                    if (results.length >= target) return results;
                 }
             }
 
@@ -5377,7 +6167,7 @@ class Collection {
     }
 
     async aggregate(pipeline) {
-        if (!this._initialized) await this.init();
+        await this._ready();
 
         const startTime = performance.now();
 
@@ -5396,19 +6186,51 @@ class Collection {
         return result;
     }
 
+    /**
+     * Insert many documents in one transaction.
+     * @param {Array<object>} documents  `_id` inside a document names it
+     * @param {object} [options]
+     * @param {boolean} [options.compressed]
+     * @param {boolean} [options.permanent]
+     * @param {boolean} [options.preserveMeta] honour `_created`/`_modified`/`_permanent`
+     *        found in the documents (used by import/restore)
+     * @returns {Promise<Array<{success: boolean, id: string, error?: string}>>}
+     *          one entry per input document, in order
+     */
     async batchAdd(documents, options = {}) {
-        if (!this._initialized) await this.init();
+        await this._ready();
 
         const startTime = performance.now();
         const operations = [];
-        const results = [];
+        const docs = [];        // Document per operation
+        const outcome = [];     // per input: { doc } or { error }
         const useSync = !this.database.encryption && !(options.compressed);
+        const batchSeen = new Map();
 
         for (const documentData of documents) {
-            const doc = new Document({data: documentData}, {
+            let input;
+            try {
+                input = Collection._splitInput(documentData, !!options.preserveMeta);
+            } catch (e) {
+                outcome.push({ error: e.message });
+                continue;
+            }
+            const doc = new Document({
+                data: input.data,
+                _id: input.id,
+                _created: input.created,
+                _modified: input.modified,
+                _attachments: input.attachments
+            }, {
                 compressed: options.compressed || false,
-                permanent: options.permanent || false
+                permanent: options.permanent !== undefined ? options.permanent : (input.permanent || false)
             }, this._serializer);
+
+            const violation = await this._indexManager.checkUnique(doc._id, doc.data, batchSeen);
+            if (violation) {
+                outcome.push({ error: violation, id: doc._id });
+                continue;
+            }
 
             if (useSync) {
                 doc.packSync();
@@ -5419,43 +6241,49 @@ class Collection {
                 type: 'add',
                 data: doc.databaseOutput()
             });
-            results.push(doc);
+            docs.push(doc);
+            outcome.push({ doc });
         }
 
-        const dbResults = await this._indexedDB.batchOperation(this._db, operations, this._storeName);
+        const dbResults = operations.length > 0
+            ? await this._indexedDB.batchOperation(this._db, operations, this._storeName)
+            : [];
 
-        for (let i = 0; i < results.length; i++) {
+        for (let i = 0; i < docs.length; i++) {
             if (dbResults[i].success) {
-                const doc = results[i];
+                const doc = docs[i];
                 const fullDoc = doc.objectOutput();
                 await this._indexManager.updateIndexForDocument(doc._id, null, fullDoc);
 
                 const sizeKB = doc._packedData.byteLength / 1024;
-                this._metadata.addDocument(doc._id, sizeKB, doc._permanent, 0);
+                this._metadata.addDocument(doc._id, sizeKB);
                 this._docCache.set(doc._id, fullDoc);
             }
         }
 
         this.database.metadata.setCollection(this._metadata);
+        this._cacheGeneration++;
         if (this._performanceMonitor) {
             this._performanceMonitor.recordOperation('batchAdd', performance.now() - startTime);
         }
 
-        return dbResults.map((r, i) => ({
-            ...r,
-            id: results[i]._id
-        }));
+        let k = 0;
+        return outcome.map(o => o.doc
+            ? { ...dbResults[k++], id: o.doc._id }
+            : { success: false, id: o.id, error: o.error });
     }
 
     async batchUpdate(updates, options = {}) {
-        if (!this._initialized) await this.init();
+        await this._ready();
 
         const startTime = performance.now();
         const operations = [];
         const oldDocs = [];
+        const oldSizes = [];
         const newDocs = [];
         const skipped = [];
         const useSync = !this.database.encryption && !(options.compressed);
+        const batchSeen = new Map();
 
         // Phase 1: Fetch only the documents we need (not the entire collection)
         const storedMap = new Map();
@@ -5502,9 +6330,15 @@ class Collection {
                 }
             }
 
-            oldDocs.push(existingDoc.objectOutput());
+            const updatedData = { ...existingDoc.data, ...Collection._splitInput(update.data || {}).data };
+            const violation = await this._indexManager.checkUnique(update.id, updatedData, batchSeen);
+            if (violation) {
+                skipped.push({ success: false, id: update.id, error: violation });
+                continue;
+            }
 
-            const updatedData = { ...existingDoc.data, ...update.data };
+            oldDocs.push(existingDoc.objectOutput());
+            oldSizes.push(stored.packedData ? stored.packedData.byteLength / 1024 : 0);
             const doc = new Document({
                 _id: update.id,
                 _created: stored._created,
@@ -5542,7 +6376,7 @@ class Collection {
                 await this._indexManager.updateIndexForDocument(doc._id, oldDocs[i], newOutput);
 
                 const sizeKB = doc._packedData.byteLength / 1024;
-                this._metadata.updateDocument(doc._id, sizeKB, doc._permanent, doc._attachments.length);
+                this._metadata.updateDocument(doc._id, oldSizes[i], sizeKB);
                 this._docCache.set(doc._id, newOutput);
             }
         }
@@ -5561,7 +6395,7 @@ class Collection {
     }
 
     async batchDelete(items) {
-        if (!this._initialized) await this.init();
+        await this._ready();
 
         const startTime = performance.now();
         const normalizedItems = items.map(item => {
@@ -5646,7 +6480,7 @@ class Collection {
                     await this._opfs.deleteAttachments(this.database.name, this.name, id);
                 }
 
-                this._metadata.removeDocument(id);
+                this._metadata.removeDocument(id, stored.packedData ? stored.packedData.byteLength / 1024 : 0);
                 this._docCache.delete(id);
             }
         }
@@ -5670,13 +6504,63 @@ class Collection {
         }
     }
 
-    async _freeSpace() {
-        const targetSize = this._settings.bufferLimitKB * 0.8;
-        while (this._metadata.sizeKB > targetSize) {
-            const oldestDocs = this._metadata.getOldestNonPermanentDocuments(10);
-            if (oldestDocs.length === 0) break;
-            await this.batchDelete(oldestDocs);
-        }
+    /**
+     * Evict the oldest non-permanent documents until the collection is under
+     * 80% of the buffer limit. Candidates come straight from the IDB 'modified'
+     * index, so a stale in-memory catalogue can no longer make this spin.
+     * Concurrent calls (interval + write path) share one run.
+     */
+    _freeSpace() {
+        if (this._freeing) return this._freeing;
+        this._freeing = (async () => {
+            const targetSize = this._settings.bufferLimitKB * 0.8;
+            while (this._metadata.sizeKB > targetSize) {
+                const oldestDocs = await this._oldestNonPermanentIds(10);
+                if (oldestDocs.length === 0) break;
+                const outcome = await this.batchDelete(oldestDocs);
+                if (!outcome.some(r => r.success)) break; // nothing deletable — stop rather than loop
+            }
+        })().finally(() => { this._freeing = null; });
+        return this._freeing;
+    }
+
+    /**
+     * Oldest non-permanent document ids, ascending by _modified, via the IDB
+     * 'modified' index cursor (falls back to a full read when the index is
+     * missing on a store created by an older version).
+     * @param {number} count
+     * @returns {Promise<Array<string>>}
+     */
+    _oldestNonPermanentIds(count) {
+        return this._indexedDB.performTransaction(this._db, [this._storeName], 'readonly', tx => new Promise((resolve, reject) => {
+            const store = tx.objectStore(this._storeName);
+            const useIndex = store.indexNames.contains('modified');
+            const source = useIndex ? store.index('modified') : store;
+            const ids = [];
+            const fallback = [];
+            const request = source.openCursor();
+            request.onerror = () => reject(request.error);
+            request.onsuccess = () => {
+                const cursor = request.result;
+                if (!cursor) {
+                    if (useIndex) return resolve(ids);
+                    fallback.sort((a, b) => a.m - b.m);
+                    return resolve(fallback.slice(0, count).map(x => x.id));
+                }
+                const value = cursor.value;
+                const id = value && value._id;
+                const isLegacyIndexRecord = typeof id === 'string' && id.startsWith(IndexManager.IDX_PREFIX);
+                if (id !== undefined && !isLegacyIndexRecord && !value._permanent) {
+                    if (useIndex) {
+                        ids.push(id);
+                        if (ids.length >= count) return resolve(ids);
+                    } else {
+                        fallback.push({ id, m: value._modified || 0 });
+                    }
+                }
+                cursor.continue();
+            };
+        }));
     }
 
     on(event, callback) {
@@ -5693,8 +6577,19 @@ class Collection {
     async _trigger(event, data) {
         const listeners = this._events.get(event);
         if (!listeners || listeners.length === 0) return;
+        const afterCommit = event.startsWith('after');
         for (const callback of listeners) {
-            await callback(data);
+            if (afterCommit) {
+                // The write is already committed: a failing observer must not
+                // make the caller believe it wasn't.
+                try {
+                    await callback(data);
+                } catch (e) {
+                    console.warn(`[LacertaDB] '${event}' listener failed:`, e);
+                }
+            } else {
+                await callback(data); // before* hooks may veto by throwing
+            }
         }
     }
 
@@ -5704,28 +6599,24 @@ class Collection {
     }
 
     async clear(options = {}) {
-        if (!this._initialized) await this.init();
+        await this._ready();
 
         if (options.force) {
             // Clear documents first
             await this._indexedDB.clear(this._db, this._storeName);
 
             // Reset metadata
-            if (this._metadata) this._metadata.destroy();
-            this._metadata = new CollectionMetadata(
-                this.name, {}, this._serializer, this._base64, this.database.name, this._db
-            );
-            this._metadata._flushSync();
+            this._metadata.reset();
+            await this._metadata.flush().catch(() => {});
             this.database.metadata.setCollection(this._metadata);
 
             // Clear cache
             this._cacheStrategy.clear();
             this._docCache.clear();
+            this._cacheGeneration++;
 
-            // Rebuild indexes after clearing
-            for (const indexName of this._indexManager.indexes.keys()) {
-                await this._indexManager.rebuildIndex(indexName);
-            }
+            // Rebuild indexes after clearing (store is empty — instant)
+            await this._indexManager.rebuildAll();
         } else {
             const allDocs = await this.getAll();
             const nonPermanentDocs = allDocs.filter(doc => !doc._permanent);
@@ -5738,24 +6629,41 @@ class Collection {
             this._cleanupInterval = null;
 
             if (this._settings.freeSpaceEvery > 0 && this._settings.sizeLimitKB !== Infinity) {
-                this._cleanupInterval = setInterval(() => this._freeSpace(), this._settings.freeSpaceEvery);
+                this._cleanupInterval = setInterval(() => this._freeSpace().catch(() => {}), this._settings.freeSpaceEvery);
             }
         }
     }
 
+    /**
+     * Force every pending write (metadata, index data) to storage.
+     * @returns {Promise<void>}
+     */
+    async flush() {
+        if (!this._initialized) return;
+        await Promise.all([
+            this._metadata ? this._metadata.flush() : Promise.resolve(),
+            this._indexManager.flushPersistence()
+        ]);
+    }
+
+    /**
+     * Tear down timers and caches, flushing what is still pending. Never
+     * deletes data.
+     * @returns {Promise<void>}
+     */
     destroy() {
-        // Flush and destroy collection metadata
+        const flushes = [];
+
         if (this._metadata) {
+            flushes.push(this._metadata.flush().catch(() => {}));
             this._metadata.destroy();
         }
 
         // Flush dirty index data to IDB before teardown. IndexManager.destroy()
         // snapshots payloads synchronously and returns the write promise, so the
-        // flush survives its own teardown (the previous flushPersistence() call
-        // was defeated by destroy() clearing _indexData underneath it).
-        let pendingFlush = Promise.resolve();
+        // flush survives its own teardown.
         if (this._indexManager) {
-            pendingFlush = this._indexManager.destroy().catch(() => {});
+            flushes.push(this._indexManager.destroy().catch(() => {}));
         }
 
         // Clear the cleanup interval
@@ -5775,13 +6683,14 @@ class Collection {
         }
 
         // NOTE: _db is a getter onto the parent Database, so there is nothing to
-        // release here. Assigning to it threw TypeError in strict mode, which
-        // aborted every teardown path (dropCollection, Database.destroy, ...).
+        // release here.
 
         // Clear event listeners
         this._events.clear();
+        this._initialized = false;
+        this._initPromise = null;
 
-        return pendingFlush;
+        return Promise.all(flushes).then(() => undefined);
     }
 }
 
@@ -5790,7 +6699,17 @@ class Collection {
 // ========================
 
 class Database {
-    constructor(name, performanceMonitor, serializer, base64) {
+    /**
+     * @param {string} name
+     * @param {PerformanceMonitor} performanceMonitor
+     * @param {TurboSerial} serializer
+     * @param {TurboBase64} base64
+     * @param {object} [options]
+     * @param {Array<string>} [options.collections] collections to declare up front so
+     *        their object stores are created by the first open instead of one
+     *        version bump each
+     */
+    constructor(name, performanceMonitor, serializer, base64, options = {}) {
         this.name = name;
         this._collections = new Map();
         this._metadata = null;
@@ -5804,9 +6723,18 @@ class Database {
         this._db = null;
         this._idbVersion = 0;
         this._knownStores = new Set();
+        this._declaredCollections = Array.isArray(options.collections) ? options.collections.slice() : [];
+        for (const name of this._declaredCollections) this._knownStores.add(name);
+        this._cloneResults = options.cloneResults !== false;
         this._ensureStorePromise = null;
+        this._openPromise = null;
         this._idbVersionKey = `lacertadb_${name}_idb_version`;
         this._idbStoresKey = `lacertadb_${name}_idb_stores`;
+
+        // Lifecycle
+        this._initialized = false;
+        this._initPromise = null;
+        this._closed = false;
 
         // Database-level encryption
         this._encryption = null;
@@ -5840,6 +6768,14 @@ class Database {
         return !!this._encryption;
     }
 
+    get initialized() {
+        return this._initialized;
+    }
+
+    get closed() {
+        return this._closed;
+    }
+
     /**
      * Open or reuse the consolidated IDB connection.
      * All collections share this single connection.
@@ -5848,32 +6784,83 @@ class Database {
     async _getConnection() {
         if (this._db) return this._db;
 
-        // Load known version and stores from localStorage
+        // Load known version and stores from localStorage (a hint only — the
+        // open below adopts whatever version IDB actually has).
         try {
-            this._idbVersion = parseInt(localStorage.getItem(this._idbVersionKey), 10) || 1;
-            const storedStores = localStorage.getItem(this._idbStoresKey);
+            this._idbVersion = parseInt(_lsGet(this._idbVersionKey), 10) || 1;
+            const storedStores = _lsGet(this._idbStoresKey);
             if (storedStores) {
                 const decoded = this._base64.decode(storedStores);
                 const list = this._serializer.deserialize(decoded);
-                this._knownStores = new Set(list);
+                for (const name of list) this._knownStores.add(name);
             }
         } catch (_) {
-            this._idbVersion = 1;
+            this._idbVersion = this._idbVersion || 1;
         }
 
         this._db = await this._openIDB(this._idbVersion);
         return this._db;
     }
 
-    /** @private Open IDB at a specific version */
-    async _openIDB(version) {
+    /** Reopen after a versionchange-triggered close. Throws once the database is closed for good. */
+    _ensureOpen() {
+        if (this._db) return Promise.resolve(this._db);
+        if (this._closed) {
+            return Promise.reject(new LacertaDBError(`Database '${this.name}' is closed`, 'DATABASE_CLOSED'));
+        }
+        if (!this._openPromise) {
+            this._openPromise = this._openIDB(this._idbVersion).then(db => {
+                this._db = db;
+                this._refreshIDBRefs();
+                this._openPromise = null;
+                return db;
+            }, e => {
+                this._openPromise = null;
+                throw e;
+            });
+        }
+        return this._openPromise;
+    }
+
+    /**
+     * @private Open IDB at a specific version (or at its current version when
+     * `version` is undefined). Creates __meta and every known store on upgrade.
+     */
+    _openIDB(version) {
         const knownStores = this._knownStores;
-        return new Promise((resolve, reject) => {
-            const request = indexedDB.open(`lacertadb_${this.name}`, version);
-            request.onerror = () => reject(new LacertaDBError(
-                'Failed to open database', 'DATABASE_OPEN_FAILED', request.error
-            ));
-            request.onsuccess = () => resolve(request.result);
+        const dbName = `lacertadb_${this.name}`;
+
+        const attempt = (v) => new Promise((resolve, reject) => {
+            const request = v === undefined ? indexedDB.open(dbName) : indexedDB.open(dbName, v);
+            let blockedTimer = null;
+            let settled = false;
+
+            request.onerror = () => {
+                if (blockedTimer) clearTimeout(blockedTimer);
+                if (settled) return;
+                settled = true;
+                reject(request.error || new Error('Failed to open database'));
+            };
+            request.onsuccess = () => {
+                if (blockedTimer) clearTimeout(blockedTimer);
+                if (settled) { request.result.close(); return; } // we already gave up
+                settled = true;
+                resolve(request.result);
+            };
+            request.onblocked = () => {
+                // Another tab holds an older version. Tabs running this version
+                // close on versionchange within milliseconds; give them a moment
+                // instead of hanging forever.
+                if (blockedTimer) return;
+                blockedTimer = setTimeout(() => {
+                    if (settled) return;
+                    settled = true;
+                    reject(new LacertaDBError(
+                        'Database open blocked: another tab holds an older version of this database',
+                        'DATABASE_OPEN_BLOCKED'
+                    ));
+                }, 5000);
+            };
             request.onupgradeneeded = event => {
                 const db = event.target.result;
                 // Always ensure __meta store exists for metadata persistence
@@ -5888,14 +6875,53 @@ class Database {
                 }
             };
         });
+
+        return attempt(version).catch(err => {
+            if (err && err.name === 'VersionError') {
+                // Our recorded version is stale (localStorage lost, or another tab
+                // upgraded). Open at whatever version IDB has and adopt it.
+                return attempt(undefined);
+            }
+            throw err;
+        }).then(db => {
+            this._adoptConnection(db);
+            return db;
+        }, err => {
+            throw err instanceof LacertaDBError ? err : new LacertaDBError(
+                'Failed to open database', 'DATABASE_OPEN_FAILED', err
+            );
+        });
     }
 
-    /**
-     * Ensure an object store exists for a collection.
-     * If the store doesn't exist, bumps the IDB version to create it.
-     * @param {string} storeName
-     * @returns {Promise<void>}
-     */
+    /** @private Record the real schema state and install close/versionchange handlers */
+    _adoptConnection(db) {
+        this._idbVersion = db.version;
+        for (const storeName of db.objectStoreNames) {
+            if (storeName !== '__meta') this._knownStores.add(storeName);
+        }
+        this._persistSchemaHint();
+
+        db.onversionchange = () => {
+            // Another tab (or dropDatabase) needs a version bump/delete. Release
+            // the connection so it isn't blocked; the next operation reopens.
+            db.close();
+            if (this._db === db) this._db = null;
+            _emit('lacertadb:versionchange', { db: this.name });
+        };
+        db.onclose = () => {
+            if (this._db === db) this._db = null;
+        };
+    }
+
+    /** @private localStorage copy of version + store list (a fast-path hint for the next open) */
+    _persistSchemaHint() {
+        _lsSet(this._idbVersionKey, String(this._idbVersion));
+        try {
+            const serialized = this._serializer.serialize(Array.from(this._knownStores));
+            _lsSet(this._idbStoresKey, this._base64.encode(serialized));
+        } catch (_) { /* best effort */ }
+    }
+
     /**
      * Ensure an object store exists for a collection.
      * Batches multiple new stores into a single IDB version bump.
@@ -5904,6 +6930,8 @@ class Database {
      * @returns {Promise<void>}
      */
     async _ensureStore(storeName) {
+        await this._ensureOpen();
+
         // Already exists in current IDB — nothing to do
         if (this._db && this._db.objectStoreNames.contains(storeName)) {
             this._knownStores.add(storeName);
@@ -5930,22 +6958,23 @@ class Database {
         if (missingStores.length === 0) return;
 
         this._ensureStorePromise = (async () => {
-            this._idbVersion++;
+            // Close current connection and reopen with new version (creates all
+            // missing stores). If another tab bumped the version meanwhile, the
+            // open adopts its version and we bump again from there.
+            for (let attempt = 0; attempt < 3; attempt++) {
+                const nextVersion = this._idbVersion + 1;
+                if (this._db) {
+                    this._db.close();
+                    this._db = null;
+                }
+                this._db = await this._openIDB(nextVersion);
+                this._refreshIDBRefs();
 
-            // Persist the new version and store list
-            localStorage.setItem(this._idbVersionKey, String(this._idbVersion));
-            const serialized = this._serializer.serialize(Array.from(this._knownStores));
-            const encoded = this._base64.encode(serialized);
-            localStorage.setItem(this._idbStoresKey, encoded);
-
-            // Close current connection and reopen with new version (creates all missing stores)
-            if (this._db) {
-                this._db.close();
-                this._db = null;
+                const db = this._db;
+                const stillMissing = Array.from(this._knownStores).some(n => !db.objectStoreNames.contains(n));
+                if (!stillMissing) return;
             }
-
-            this._db = await this._openIDB(this._idbVersion);
-            this._refreshIDBRefs();
+            throw new LacertaDBError('Could not create object stores', 'STORE_CREATE_FAILED');
         })();
 
         try {
@@ -5957,17 +6986,10 @@ class Database {
 
     /**
      * Re-point every object holding a snapshot of the IDB connection at the
-     * current one.
-     *
-     * _ensureStore() closes and reopens the connection to create object stores.
-     * Collection reads the connection through a getter and is unaffected, but
-     * DatabaseMetadata, Settings, QuickStore and each CollectionMetadata receive
-     * it by value at construction. Their write guard is
-     * `db.objectStoreNames.contains('__meta')`, which still reads from the closed
-     * connection's cached list, so the guard passes and db.transaction() throws
-     * InvalidStateError -- which _writeMeta swallows. The result was that every
-     * metadata and quickstore write was silently discarded from the first
-     * version bump onward.
+     * current one. _ensureStore() closes and reopens the connection to create
+     * object stores; Collection reads the connection through a getter and is
+     * unaffected, but DatabaseMetadata, Settings, QuickStore and each
+     * CollectionMetadata receive it by value at construction.
      * @private
      */
     _refreshIDBRefs() {
@@ -5982,49 +7004,163 @@ class Database {
         }
     }
 
-    async init(options = {}) {
-        // Open the consolidated IDB connection first (needed for metadata IDB persistence)
-        await this._getConnection();
+    /**
+     * Initialize once. Concurrent callers share the in-flight promise.
+     * @param {object} [options]
+     * @param {string} [options.pin] enable database-level encryption
+     * @param {Array<string>} [options.collections] collections to declare
+     * @returns {Promise<Database>}
+     */
+    init(options = {}) {
+        if (this._initialized) return Promise.resolve(this);
+        if (this._closed) {
+            return Promise.reject(new LacertaDBError(`Database '${this.name}' is closed`, 'DATABASE_CLOSED'));
+        }
+        if (!this._initPromise) {
+            this._initPromise = this._init(options).then(() => {
+                this._initialized = true;
+                return this;
+            }, e => {
+                this._initPromise = null;
+                throw e;
+            });
+        }
+        return this._initPromise;
+    }
 
-        // Ensure __meta store exists
-        if (!this._db.objectStoreNames.contains('__meta')) {
-            await this._ensureStore('__meta');
+    async _init(options) {
+        if (Array.isArray(options.collections)) {
+            for (const name of options.collections) {
+                if (!this._declaredCollections.includes(name)) this._declaredCollections.push(name);
+                this._knownStores.add(name);
+            }
         }
 
-        // Load metadata from IDB (with localStorage migration/fallback)
-        this._metadata = await DatabaseMetadata.loadAsync(this.name, this._serializer, this._base64, this._db);
-        this._settings = await Settings.loadAsync(this.name, this._serializer, this._base64, this._db);
-        this._quickStore = new QuickStore(this.name, this._serializer, this._base64, this._db);
-        await this._quickStore.hydrateFromIDB();
+        let encryptionPromise = null;
+        try {
+            // Open the consolidated IDB connection first (needed for metadata IDB persistence)
+            await this._getConnection();
 
-        // Migrate old per-collection databases if they exist
-        await this._migrateOldDatabases();
+            // Ensure __meta store exists
+            if (!this._db.objectStoreNames.contains('__meta')) {
+                await this._ensureStore('__meta');
+            }
 
-        if (options.pin) {
-            await this._initializeEncryption(options.pin, options.salt, options.encryptionConfig);
+            // One transaction for every database-level record
+            const [dbmetaRecord, settingsRecord, quickRecord, encRecord] = await Database._metaRead(this._db, [
+                { key: `dbmeta_${this.name}` },
+                { key: `settings_${this.name}` },
+                { key: `quickstore_${this.name}` },
+                { key: `encmeta_${this.name}` }
+            ]);
+
+            // Key derivation (PBKDF2, hundreds of ms) only needs the salt: start it
+            // now so it overlaps the rest of init instead of following it.
+            if (options.pin) {
+                encryptionPromise = this._initializeEncryption(options.pin, options.salt, options.encryptionConfig, encRecord);
+                encryptionPromise.catch(() => {}); // observed below; avoid an unhandled rejection meanwhile
+            }
+
+            this._metadata = DatabaseMetadata.fromRecord(this.name, dbmetaRecord, this._serializer, this._base64, this._db);
+            this._settings = Settings.fromRecord(this.name, settingsRecord, this._serializer, this._base64, this._db);
+            this._quickStore = new QuickStore(this.name, this._serializer, this._base64, this._db);
+            this._quickStore.hydrate(quickRecord);
+
+            // Migrate old per-collection databases if they exist
+            await this._migrateOldDatabases();
+
+            // Declared collections: registered now (lazy init). A fresh database
+            // created their stores in the first open; an existing one gets a
+            // single batched version bump for whatever is missing.
+            for (const name of this._declaredCollections) {
+                if (!this._collections.has(name)) this._registerCollection(name);
+            }
+            const missingDeclared = this._declaredCollections.find(n => !this._db.objectStoreNames.contains(n));
+            if (missingDeclared !== undefined) {
+                await this._ensureStore(missingDeclared);
+            }
+
+            if (encryptionPromise) {
+                await encryptionPromise;
+            }
+        } catch (e) {
+            if (encryptionPromise) await encryptionPromise.catch(() => {});
+            throw e;
         }
+    }
 
-        return this;
+    // ---- __meta store access ----
+
+    /**
+     * Read several __meta records in ONE readonly transaction.
+     * @param {IDBDatabase} db
+     * @param {Array<{key?: string, range?: [string, string]}>} requests
+     * @returns {Promise<Array<object|Array<object>|null>>} one entry per request:
+     *          the record (or null) for `key`, the array of records for `range`
+     */
+    static _metaRead(db, requests) {
+        return new Promise((resolve, reject) => {
+            if (!db || !db.objectStoreNames.contains('__meta')) {
+                return resolve(requests.map(r => (r.range ? [] : null)));
+            }
+            let tx;
+            try {
+                tx = db.transaction('__meta', 'readonly');
+            } catch (e) {
+                return reject(new LacertaDBError('Metadata read failed', 'META_READ_FAILED', e));
+            }
+            const store = tx.objectStore('__meta');
+            const results = requests.map(r => (r.range ? [] : null));
+            requests.forEach((r, i) => {
+                const req = r.range
+                    ? store.getAll(IDBKeyRange.bound(r.range[0], r.range[1]))
+                    : store.get(r.key);
+                req.onsuccess = () => {
+                    results[i] = req.result === undefined ? (r.range ? [] : null) : req.result;
+                };
+            });
+            tx.oncomplete = () => resolve(results);
+            tx.onerror = () => reject(new LacertaDBError('Metadata read failed', 'META_READ_FAILED', tx.error));
+            tx.onabort = () => reject(new LacertaDBError('Metadata read aborted', 'META_READ_ABORTED', tx.error));
+        });
     }
 
     /**
      * Read a metadata entry from the __meta IDB store.
+     * Resolves null when absent; REJECTS on failure (a failed read is not "empty").
      * @param {IDBDatabase} db
      * @param {string} key
      * @returns {Promise<*>}
      */
     static async _readMeta(db, key) {
-        if (!db || !db.objectStoreNames.contains('__meta')) return null;
-        return new Promise((resolve) => {
-            try {
-                const tx = db.transaction('__meta', 'readonly');
-                const store = tx.objectStore('__meta');
-                const request = store.get(key);
-                request.onsuccess = () => resolve(request.result || null);
-                request.onerror = () => resolve(null);
-            } catch (e) {
-                resolve(null);
+        const [record] = await Database._metaRead(db, [{ key }]);
+        return record;
+    }
+
+    /**
+     * Write several records to the __meta store in ONE transaction. Each record
+     * must carry its own `_id`. Resolves on transaction complete; rejects on
+     * any failure.
+     * @param {IDBDatabase} db
+     * @param {Array<object>} records
+     * @returns {Promise<void>}
+     */
+    static _writeMetaMany(db, records) {
+        return new Promise((resolve, reject) => {
+            if (!db || !db.objectStoreNames.contains('__meta')) {
+                return reject(new LacertaDBError('Metadata store unavailable', 'META_STORE_MISSING'));
             }
+            let tx;
+            try {
+                tx = db.transaction('__meta', 'readwrite');
+                const store = tx.objectStore('__meta');
+                for (const record of records) store.put(record);
+            } catch (e) {
+                return reject(new LacertaDBError('Metadata write failed', 'META_WRITE_FAILED', e));
+            }
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(new LacertaDBError('Metadata write failed', 'META_WRITE_FAILED', tx.error));
+            tx.onabort = () => reject(new LacertaDBError('Metadata write aborted', 'META_WRITE_ABORTED', tx.error));
         });
     }
 
@@ -6032,64 +7168,93 @@ class Database {
      * Write a metadata entry to the __meta IDB store.
      * @param {IDBDatabase} db
      * @param {string} key
-     * @param {*} data - Must include _id property matching key
-     * @returns {Promise<void>}
+     * @param {*} data - body; `_id` is set to key
+     * @returns {Promise<void>} resolves once the transaction has committed; rejects on failure
      */
-    static async _writeMeta(db, key, data) {
-        if (!db || !db.objectStoreNames.contains('__meta')) return;
-        return new Promise((resolve) => {
+    static _writeMeta(db, key, data) {
+        return Database._writeMetaMany(db, [{ ...data, _id: key }]);
+    }
+
+    /** Delete one __meta record. */
+    static _deleteMeta(db, key) {
+        return Database._deleteMetaRange(db, key, key);
+    }
+
+    /** Delete every __meta record whose key lies in [lower, upper]. */
+    static _deleteMetaRange(db, lower, upper) {
+        return new Promise((resolve, reject) => {
+            if (!db || !db.objectStoreNames.contains('__meta')) return resolve();
+            let tx;
             try {
-                const tx = db.transaction('__meta', 'readwrite');
-                const store = tx.objectStore('__meta');
-                const record = { _id: key, ...data };
-                const request = store.put(record);
-                request.onsuccess = () => resolve();
-                request.onerror = () => resolve();
-                tx.oncomplete = () => resolve();
+                tx = db.transaction('__meta', 'readwrite');
+                tx.objectStore('__meta').delete(IDBKeyRange.bound(lower, upper));
             } catch (e) {
-                resolve();
+                return reject(new LacertaDBError('Metadata delete failed', 'META_WRITE_FAILED', e));
             }
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => reject(new LacertaDBError('Metadata delete failed', 'META_WRITE_FAILED', tx.error));
+            tx.onabort = () => reject(new LacertaDBError('Metadata delete aborted', 'META_WRITE_ABORTED', tx.error));
         });
     }
 
-    async _initializeEncryption(pin, salt = null, config = {}) {
+    // ---- Encryption ----
+
+    /**
+     * The salt and wrapped master key live in the __meta store of the same IDB
+     * database as the data they protect (record `encmeta_<db>`), with a
+     * localStorage copy as a secondary. Before 0.15 localStorage was the only
+     * copy: clearing it made every encrypted document unrecoverable.
+     * @private
+     */
+    async _initializeEncryption(pin, salt = null, config = {}, encRecord = null) {
         const encMetaKey = `lacertadb_${this.name}_encryption`;
         let existingMetadata = null;
-        const stored = localStorage.getItem(encMetaKey);
+        let source = null;
 
-        if (stored) {
-            const decoded = this._base64.decode(stored);
-            existingMetadata = this._serializer.deserialize(decoded);
+        const bytes = _metaBytes(encRecord, this._base64);
+        if (bytes) {
+            existingMetadata = this._serializer.deserialize(bytes);
+            source = 'idb';
+        } else {
+            const stored = _lsGet(encMetaKey);
+            if (stored) {
+                existingMetadata = this._serializer.deserialize(this._base64.decode(stored));
+                source = 'localStorage';
+            }
         }
 
-        this._encryption = new SecureDatabaseEncryption(config, this._serializer, this._base64);
-        const newMeta = await this._encryption.initialize(pin, existingMetadata);
+        const encryption = new SecureDatabaseEncryption(config, this._serializer, this._base64);
+        const newMeta = await encryption.initialize(pin, existingMetadata);
+        this._encryption = encryption;
 
         if (!existingMetadata) {
-            const serialized = this._serializer.serialize(newMeta);
-            const encoded = this._base64.encode(serialized);
-            localStorage.setItem(encMetaKey, encoded);
+            await this._persistEncryptionMeta(newMeta);
+        } else if (source === 'localStorage') {
+            await this._persistEncryptionMeta(existingMetadata); // migrate the copy into IDB
         }
+    }
+
+    /** @private IDB copy is required; the localStorage copy is best effort. */
+    async _persistEncryptionMeta(meta) {
+        const serialized = _ownBytes(this._serializer.serialize(meta));
+        await Database._writeMeta(this._db, `encmeta_${this.name}`, { bytes: serialized });
+        _lsSet(`lacertadb_${this.name}_encryption`, this._base64.encode(serialized));
     }
 
     async changePin(oldPin, newPin) {
         if (!this._encryption) {
-            throw new Error('Database is not encrypted');
+            throw new LacertaDBError('Database is not encrypted', 'DATABASE_NOT_ENCRYPTED');
         }
 
         const newMeta = await this._encryption.changePin(oldPin, newPin);
-
-        const encMetaKey = `lacertadb_${this.name}_encryption`;
-        const serialized = this._serializer.serialize(newMeta);
-        const encoded = this._base64.encode(serialized);
-        localStorage.setItem(encMetaKey, encoded);
-
+        await this._ensureOpen();
+        await this._persistEncryptionMeta(newMeta);
         return true;
     }
 
     async storePrivateKey(keyName, privateKey, additionalAuth = '') {
         if (!this._encryption) {
-            throw new Error('Database must be encrypted to store private keys');
+            throw new LacertaDBError('Database must be encrypted to store private keys', 'DATABASE_NOT_ENCRYPTED');
         }
 
         const encryptedKey = await this._encryption.encryptPrivateKey(
@@ -6102,12 +7267,12 @@ class Database {
             keyStore = await this.createCollection('__private_keys__');
         }
 
-        await keyStore.add({
+        // upsert: re-storing a key replaces it instead of failing on the duplicate id
+        await keyStore.upsert(keyName, {
             name: keyName,
             key: encryptedKey,
             createdAt: Date.now()
         }, {
-            id: keyName,
             permanent: true
         });
 
@@ -6116,30 +7281,25 @@ class Database {
 
     async getPrivateKey(keyName, additionalAuth = '') {
         if (!this._encryption) {
-            throw new Error('Database must be encrypted to retrieve private keys');
+            throw new LacertaDBError('Database must be encrypted to retrieve private keys', 'DATABASE_NOT_ENCRYPTED');
         }
 
         const keyStore = await this.getCollection('__private_keys__');
         const doc = await keyStore.get(keyName);
 
         if (!doc) {
-            throw new Error(`Private key '${keyName}' not found`);
+            throw new LacertaDBError(`Private key '${keyName}' not found`, 'PRIVATE_KEY_NOT_FOUND');
         }
 
         return await this._encryption.decryptPrivateKey(doc.key, additionalAuth);
     }
 
-    async createCollection(name, options) {
-        if (this._collections.has(name)) {
-            throw new LacertaDBError(`Collection '${name}' already exists.`, 'COLLECTION_EXISTS');
-        }
+    // ---- Collections ----
 
-        // Ensure the object store exists in the consolidated IDB
-        await this._ensureStore(name);
-
+    /** @private Create the in-memory handle and catalogue entry (no init, no IDB) */
+    _registerCollection(name) {
         const collection = new Collection(name, this);
         this._collections.set(name, collection);
-
         if (!this._metadata.collections[name]) {
             this._metadata.setCollection(new CollectionMetadata(
                 name, {}, this._serializer, this._base64, this.name, this._db
@@ -6148,28 +7308,39 @@ class Database {
         return collection;
     }
 
-    async getCollection(name) {
+    async createCollection(name, options) {
         if (this._collections.has(name)) {
-            const collection = this._collections.get(name);
-            if (!collection.initialized) {
-                await collection.init();
+            throw new LacertaDBError(`Collection '${name}' already exists.`, 'COLLECTION_EXISTS');
+        }
+
+        // Register first so a concurrent getCollection() shares this handle
+        const collection = this._registerCollection(name);
+
+        // Ensure the object store exists in the consolidated IDB
+        await this._ensureStore(name);
+        return collection;
+    }
+
+    /**
+     * Get an initialized collection. Concurrent callers share one handle and
+     * one init.
+     * @param {string} name
+     * @returns {Promise<Collection>}
+     */
+    getCollection(name) {
+        let collection = this._collections.get(name);
+        if (!collection) {
+            if (!this._metadata.collections[name]) {
+                return Promise.reject(new LacertaDBError(`Collection '${name}' not found.`, 'COLLECTION_NOT_FOUND'));
             }
-            return collection;
+            collection = this._registerCollection(name);
         }
-        if (this._metadata.collections[name]) {
-            // Ensure store exists before initializing
-            await this._ensureStore(name);
-            const collection = new Collection(name, this);
-            this._collections.set(name, collection);
-            await collection.init();
-            return collection;
-        }
-        throw new LacertaDBError(`Collection '${name}' not found.`, 'COLLECTION_NOT_FOUND');
+        return collection.init();
     }
 
     /**
      * Ensure a collection handle exists in memory without triggering init().
-     * Creates the IDB object store if needed.
+     * The object store is created by the next _ensureStore or IDB open.
      * The collection will lazy-init on first actual operation.
      * @param {string} name
      * @returns {Collection}
@@ -6178,24 +7349,12 @@ class Database {
         if (this._collections.has(name)) {
             return this._collections.get(name);
         }
-        // Mark store as known — will be created on next _ensureStore or IDB open
+        // Mark store as known — persisted so a warm start creates all stores in one shot
         if (!this._knownStores.has(name)) {
             this._knownStores.add(name);
-            // Persist so warm start creates all stores in one shot
-            try {
-                const serialized = this._serializer.serialize(Array.from(this._knownStores));
-                const encoded = this._base64.encode(serialized);
-                localStorage.setItem(this._idbStoresKey, encoded);
-            } catch (_) {}
+            this._persistSchemaHint();
         }
-        const collection = new Collection(name, this);
-        this._collections.set(name, collection);
-        if (!this._metadata.collections[name]) {
-            this._metadata.setCollection(new CollectionMetadata(
-                name, {}, this._serializer, this._base64, this.name, this._db
-            ));
-        }
-        return collection;
+        return this._registerCollection(name);
     }
 
     async dropCollection(name) {
@@ -6203,20 +7362,31 @@ class Database {
             const collection = this._collections.get(name);
             if (collection.initialized) {
                 await collection.clear({ force: true });
-                collection.destroy();
             }
+            await collection.destroy();
             this._collections.delete(name);
         }
 
         this._metadata.removeCollection(name);
 
-        // Clean up collection-level metadata and index localStorage keys
-        localStorage.removeItem(`lacertadb_${this.name}_${name}_collmeta`);
-        localStorage.removeItem(`lacertadb_${this.name}_${name}_indexes`);
+        // Clean up collection-level metadata: legacy localStorage keys and the
+        // __meta records (collmeta, index definitions, index blobs). Leaving
+        // them behind resurrects stale stats and indexes when the collection
+        // is re-created.
+        _lsRemove(`lacertadb_${this.name}_${name}_collmeta`);
+        _lsRemove(`lacertadb_${this.name}_${name}_indexes`);
+        if (this._db) {
+            const [lower, upper] = IndexManager.blobRange(this.name, name);
+            await Promise.all([
+                Database._deleteMeta(this._db, `collmeta_${this.name}_${name}`),
+                Database._deleteMeta(this._db, `idxmeta_${this.name}_${name}`),
+                Database._deleteMetaRange(this._db, lower, upper)
+            ]).catch(e => console.warn('[LacertaDB] Could not remove collection metadata:', e.message));
+        }
 
         // Clear the store contents (can't delete an object store without version bump,
         // but clearing it is equivalent for our purposes — the empty store costs nothing)
-        if (this._db && this._knownStores.has(name)) {
+        if (this._db && this._knownStores.has(name) && this._db.objectStoreNames.contains(name)) {
             try {
                 const idbUtil = new IndexedDBUtility();
                 await idbUtil.clear(this._db, name);
@@ -6228,7 +7398,7 @@ class Database {
         // Also clean up old per-collection database if it exists (migration residue)
         const legacyDbName = `${this.name}_${name}`;
         try {
-            await new Promise((resolve, reject) => {
+            await new Promise((resolve) => {
                 const deleteReq = indexedDB.deleteDatabase(legacyDbName);
                 deleteReq.onsuccess = resolve;
                 deleteReq.onerror = resolve; // don't fail if it doesn't exist
@@ -6244,17 +7414,29 @@ class Database {
      */
     async _migrateOldDatabases() {
         const migrationKey = `lacertadb_${this.name}_consolidated`;
-        if (localStorage.getItem(migrationKey)) return; // already migrated
+        if (_lsGet(migrationKey)) return; // already migrated
 
         const collectionNames = Object.keys(this._metadata.collections || {});
         if (collectionNames.length === 0) {
-            localStorage.setItem(migrationKey, '1');
+            _lsSet(migrationKey, '1');
             return;
+        }
+
+        // Where supported, ask IDB which databases exist instead of probing each
+        // legacy name with an open/abort/delete cycle.
+        let existing = null;
+        if (typeof indexedDB.databases === 'function') {
+            try {
+                existing = new Set((await indexedDB.databases()).map(d => d.name));
+            } catch (_) {
+                existing = null;
+            }
         }
 
         let migrated = 0;
         for (const collName of collectionNames) {
             const legacyDbName = `${this.name}_${collName}`;
+            if (existing && !existing.has(legacyDbName)) continue;
 
             try {
                 // Try to open the old per-collection database
@@ -6333,7 +7515,7 @@ class Database {
             console.log(`[LacertaDB] Migrated ${migrated} collections to consolidated database`);
         }
 
-        localStorage.setItem(migrationKey, '1');
+        _lsSet(migrationKey, '1');
     }
 
     listCollections() {
@@ -6355,13 +7537,14 @@ class Database {
         };
     }
 
+    /** @returns {Promise<void>} */
     updateSettings(newSettings) {
-        this._settings.updateSettings(newSettings);
+        return this._settings.updateSettings(newSettings);
     }
 
     async export(format = 'json', password = null) {
         const data = {
-            version: '0.12.0',
+            version: '0.15.0',
             database: this.name,
             timestamp: Date.now(),
             collections: {}
@@ -6400,6 +7583,8 @@ class Database {
             throw new LacertaDBError('Failed to parse import data', 'IMPORT_PARSE_FAILED', e);
         }
 
+        let imported = 0;
+        let skipped = 0;
         for (const collName in parsed.collections) {
             const docs = parsed.collections[collName];
             let collection;
@@ -6412,13 +7597,15 @@ class Database {
                     throw e;
                 }
             }
-            await collection.batchAdd(docs);
+            const outcome = await collection.batchAdd(docs, { preserveMeta: true });
+            imported += outcome.filter(r => r.success).length;
+            skipped += outcome.filter(r => !r.success).length;
         }
 
-        const docCount = Object.values(parsed.collections).reduce((sum, docs) => sum + docs.length, 0);
         return {
             collections: Object.keys(parsed.collections).length,
-            documents: docCount
+            documents: imported,
+            skipped
         };
     }
 
@@ -6427,46 +7614,65 @@ class Database {
         this._collections.clear();
         if (this._metadata) this._metadata.destroy();
         this._metadata = new DatabaseMetadata(this.name, {}, this._serializer, this._base64, this._db);
-        this._metadata.save();
-        this._quickStore.clear();
+        await this._metadata.save();
+        await this._quickStore.clear();
     }
 
-    async destroy() {
-        // Destroy all collections first
-        for (const collection of this._collections.values()) {
-            if (collection.initialized) {
-                await collection.clear({ force: true });
-                collection.destroy();
+    /**
+     * Force every pending write to storage: collection metadata, index data,
+     * database metadata and the QuickStore.
+     * @returns {Promise<void>}
+     */
+    async flush() {
+        if (!this._initialized || this._closed) return;
+        await this._ensureOpen();
+        await Promise.all([
+            ...Array.from(this._collections.values(), c => c.flush()),
+            this._metadata ? this._metadata.flush() : Promise.resolve(),
+            this._quickStore ? this._quickStore.flush() : Promise.resolve()
+        ]);
+    }
+
+    /**
+     * Flush pending writes, stop timers and close the IDB connection. The data
+     * is untouched; reopen with LacertaDB.getDatabase(). To delete a database
+     * use LacertaDB.dropDatabase().
+     * @param {object} [options]
+     * @param {boolean} [options.flush=true]
+     * @returns {Promise<void>}
+     */
+    async close(options = {}) {
+        if (this._closed) return;
+        try {
+            if (options.flush !== false) await this.flush();
+        } finally {
+            this._closed = true;
+            for (const collection of this._collections.values()) {
+                await collection.destroy().catch(() => {});
             }
-        }
-        this._collections.clear();
+            this._collections.clear();
 
-        // Close consolidated IDB connection
-        if (this._db) {
-            this._db.close();
-            this._db = null;
-        }
+            if (this._quickStore) this._quickStore.destroy();
+            if (this._metadata) this._metadata.destroy();
+            if (this._settings) this._settings.destroy();
+            if (this._encryption) this._encryption.destroy();
 
-        // Clear quickstore
-        if (this._quickStore) {
-            this._quickStore.destroy();
+            if (this._db) {
+                this._db.close();
+                this._db = null;
+            }
+            this._initialized = false;
+            this._initPromise = null;
         }
+    }
 
-        // Destroy database metadata
-        if (this._metadata) {
-            this._metadata.destroy();
-        }
-
-        // Destroy encryption
-        if (this._encryption) {
-            this._encryption.destroy();
-        }
-
-        // Clear references
-        this._metadata = null;
-        this._settings = null;
-        this._quickStore = null;
-        this._performanceMonitor = null;
+    /**
+     * Alias of close(). Since 0.15 this never deletes data — the previous
+     * behaviour (clearing every collection on teardown) was a footgun.
+     * @returns {Promise<void>}
+     */
+    destroy() {
+        return this.close();
     }
 }
 
@@ -6483,6 +7689,9 @@ class LacertaDB {
         const serialConfig = { ...TURBO_SERIAL_DEFAULTS, ...(config.turboSerial || {}) };
         this._serializer = new TurboSerial(serialConfig);
         this._base64 = new TurboBase64();
+
+        // Reads return copies of cached documents unless disabled (see Collection._out)
+        this._cloneResults = config.cloneResults !== false;
     }
 
     get performanceMonitor() {
@@ -6497,46 +7706,71 @@ class LacertaDB {
         return this._base64;
     }
 
-    async getDatabase(name, options = {}) {
-        if (!this._databases.has(name)) {
-            const db = new Database(name, this._performanceMonitor, this._serializer, this._base64);
-            await db.init(options);
-            this._databases.set(name, db);
+    /**
+     * Open (or reuse) a database. Concurrent calls for the same name share one
+     * instance and one init; a failed init discards the instance so the call
+     * can be retried.
+     * @param {string} name
+     * @param {object} [options]
+     * @param {string} [options.pin] enable database-level encryption
+     * @param {Array<string>} [options.collections] declare collections so their
+     *        stores are created by the first open
+     * @returns {Promise<Database>}
+     */
+    getDatabase(name, options = {}) {
+        const existing = this._databases.get(name);
+        if (existing && !existing.closed) {
+            return existing.init(options);
         }
-        return this._databases.get(name);
+
+        const dbOptions = { cloneResults: this._cloneResults, ...options };
+        const db = new Database(name, this._performanceMonitor, this._serializer, this._base64, dbOptions);
+        this._databases.set(name, db);
+        return db.init(dbOptions).catch(async e => {
+            if (this._databases.get(name) === db) this._databases.delete(name);
+            await db.close({ flush: false }).catch(() => {});
+            throw e;
+        });
     }
 
-    async getSecureDatabase(name, pin, salt = null, encryptionConfig = {}) {
-        return this.getDatabase(name, { pin, salt, encryptionConfig });
+    async getSecureDatabase(name, pin, salt = null, encryptionConfig = {}, options = {}) {
+        return this.getDatabase(name, { ...options, pin, salt, encryptionConfig });
     }
 
+    /**
+     * Delete a database and everything it holds (IDB database, localStorage keys).
+     * @param {string} name
+     */
     async dropDatabase(name) {
         if (this._databases.has(name)) {
             const db = this._databases.get(name);
-            await db.clearAll();
-            db.destroy();
+            await db.close({ flush: false }).catch(() => {});
             this._databases.delete(name);
         }
 
         ['metadata', 'settings', 'version', 'encryption', 'idb_version', 'idb_stores', 'consolidated'].forEach(suffix => {
-            localStorage.removeItem(`lacertadb_${name}_${suffix}`);
+            _lsRemove(`lacertadb_${name}_${suffix}`);
         });
 
-        // Clean up quickstore
+        // Clean up legacy quickstore localStorage keys
         const quickStore = new QuickStore(name, this._serializer, this._base64);
-        quickStore.clear();
+        await quickStore.clear();
 
         // Clean up all collection-level localStorage keys
-        const keysToRemove = [];
-        for (let i = 0; i < localStorage.length; i++) {
-            const key = localStorage.key(i);
-            if (key && key.startsWith(`lacertadb_${name}_`)) {
-                keysToRemove.push(key);
+        if (typeof localStorage !== 'undefined') {
+            const keysToRemove = [];
+            for (let i = 0; i < localStorage.length; i++) {
+                const key = localStorage.key(i);
+                if (key && key.startsWith(`lacertadb_${name}_`)) {
+                    keysToRemove.push(key);
+                }
             }
+            keysToRemove.forEach(_lsRemove);
         }
-        keysToRemove.forEach(key => localStorage.removeItem(key));
 
-        // Delete the consolidated IDB database
+        // Delete the consolidated IDB database. Open connections in other tabs
+        // receive versionchange and close themselves; a still-blocked delete
+        // completes as soon as they do.
         await new Promise((resolve) => {
             const deleteReq = indexedDB.deleteDatabase(`lacertadb_${name}`);
             deleteReq.onsuccess = resolve;
@@ -6545,28 +7779,52 @@ class LacertaDB {
         });
     }
 
-    listDatabases() {
+    /**
+     * Names of the LacertaDB databases on this origin.
+     * Uses indexedDB.databases() where available; localStorage keys are only a
+     * fallback for browsers without it (and for legacy, unmigrated data).
+     * @returns {Promise<Array<string>>}
+     */
+    async listDatabases() {
         const dbNames = new Set();
-        for (let i = 0; i < localStorage.length; i++) {
-            const key = localStorage.key(i);
-            if (key && key.startsWith('lacertadb_')) {
-                const match = key.match(/^lacertadb_([^_]+)_(metadata|settings|version|encryption|quickstore)$/);
-                if (match) {
-                    dbNames.add(match[1]);
+
+        if (typeof indexedDB.databases === 'function') {
+            try {
+                for (const info of await indexedDB.databases()) {
+                    if (info.name && info.name.startsWith('lacertadb_')) {
+                        dbNames.add(info.name.slice('lacertadb_'.length));
+                    }
+                }
+            } catch (_) { /* fall through to localStorage */ }
+        }
+
+        if (typeof localStorage !== 'undefined') {
+            const suffixes = ['metadata', 'settings', 'version', 'encryption', 'quickstore', 'idb_version', 'idb_stores', 'consolidated'];
+            for (let i = 0; i < localStorage.length; i++) {
+                const key = localStorage.key(i);
+                if (!key || !key.startsWith('lacertadb_')) continue;
+                for (const suffix of suffixes) {
+                    if (key.endsWith(`_${suffix}`)) {
+                        const name = key.slice('lacertadb_'.length, key.length - suffix.length - 1);
+                        if (name) dbNames.add(name);
+                        break;
+                    }
                 }
             }
         }
+
+        for (const name of this._databases.keys()) dbNames.add(name);
         return [...dbNames];
     }
 
     async createBackup(password = null) {
         const backup = {
-            version: '0.12.0',
+            version: '0.15.0',
             timestamp: Date.now(),
             databases: {}
         };
 
-        for (const dbName of this.listDatabases()) {
+        for (const dbName of await this.listDatabases()) {
             const db = await this.getDatabase(dbName);
             const exported = await db.export('json');
             const decoded = this._base64.decode(exported);
@@ -6610,20 +7868,24 @@ class LacertaDB {
         return results;
     }
 
-    close() {
-        for (const db of this._databases.values()) {
-            if (db._db) {
-                db._db.close();
-                db._db = null;
-            }
-        }
+    /**
+     * Flush and close every open database. Data is untouched.
+     * @returns {Promise<void>}
+     */
+    async close() {
+        const dbs = Array.from(this._databases.values());
+        this._databases.clear();
+        const outcomes = await Promise.allSettled(dbs.map(db => db.close()));
+        const failed = outcomes.find(o => o.status === 'rejected');
+        if (failed) throw failed.reason; // every database was still closed; report the first flush failure
     }
 
+    /**
+     * Alias of close(). Never deletes data (see Database.destroy()).
+     * @returns {Promise<void>}
+     */
     destroy() {
-        for (const db of this._databases.values()) {
-            db.destroy();
-        }
-        this._databases.clear();
+        return this.close();
     }
 }
 

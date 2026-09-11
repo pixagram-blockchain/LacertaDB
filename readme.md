@@ -2,7 +2,7 @@
   <img src="https://raw.githubusercontent.com/pixagram-blockchain/LacertaDB/main/logo.webp?raw=true" alt="LacertaDB Logo" width="800"/>
 </p>
 
-<h1 align="center">LacertaDB 0.13.2</h1>
+<h1 align="center">LacertaDB 0.15.0</h1>
 
 <p align="center">
   <strong>A high-performance, browser-native document database with encryption, indexing, and MongoDB-like queries.</strong>
