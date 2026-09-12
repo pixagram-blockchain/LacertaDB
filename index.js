@@ -193,6 +193,8 @@ function _haversineMeters(a, b) {
 }
 
 const _isGeoPoint = v => v !== null && typeof v === 'object' && typeof v.lat === 'number' && typeof v.lng === 'number';
+const _TRUE = () => true;
+const _FALSE = () => false;
 
 /** Keys the library manages itself; they never live inside a document's data. */
 const _RESERVED_DOC_KEYS = ['_id', '_created', '_modified', '_permanent', '_attachments', '_encrypted', '_compressed'];
@@ -1616,9 +1618,16 @@ function _btreeTypeRank(v) {
 }
 
 function _btreeCmp(a, b) {
-    // Identical references (covers same-value primitives and same object)
+    // Small enough to be inlined into every node search; the two same-type
+    // cases that dominate real indexes never leave it.
     if (a === b) return 0;
+    if (typeof a === 'number' && typeof b === 'number' && a === a && b === b) return a < b ? -1 : 1;
+    if (typeof a === 'string' && typeof b === 'string') return a < b ? -1 : 1;
+    return _btreeCmpSlow(a, b);
+}
 
+/** Mixed types, NaN, Dates, bigints, booleans, objects: total order by rank, then within rank. */
+function _btreeCmpSlow(a, b) {
     const ra = _btreeTypeRank(a);
     const rb = _btreeTypeRank(b);
     if (ra !== rb) return ra < rb ? -1 : 1;
@@ -2219,74 +2228,141 @@ class BTreeIndex {
      * @returns {BTreeIndex}
      */
     static fromSortedEntries(entries, order = 4) {
+        if (!Array.isArray(entries) || entries.length === 0) return new BTreeIndex(order);
+        // Filter out null/undefined keys
+        const clean = [];
+        for (let i = 0; i < entries.length; i++) {
+            if (entries[i][0] !== undefined && entries[i][0] !== null) clean.push(entries[i]);
+        }
+        return BTreeIndex._bulkLoad(clean.length, i => clean[i][0], i => new Set(clean[i][1]), order);
+    }
+
+    /**
+     * Compact persisted form (struct-of-arrays): keys as a Float64Array when
+     * every key is a number (otherwise a plain array), an interned docId table,
+     * and every posting list concatenated into one Int32Array. Restoring is
+     * dominated by typed-array copies instead of one small array per key.
+     * @returns {{ keys: Float64Array|Array, offsets: Int32Array, postings: Int32Array, docIds: Array }}
+     */
+    toPersistable() {
+        const keys = [];
+        const offsets = [0];
+        const postings = [];
+        const docIds = [];
+        const ord = new Map();
+        let allNumbers = true;
+
+        const visit = (node) => {
+            for (let i = 0; i < node.n; i++) {
+                if (!node.leaf && node.children[i]) visit(node.children[i]);
+                const set = node.values[i];
+                if (set && set.size > 0) {
+                    const key = node.keys[i];
+                    if (typeof key !== 'number') allNumbers = false;
+                    keys.push(key);
+                    for (const id of set) {
+                        let o = ord.get(id);
+                        if (o === undefined) { o = docIds.length; docIds.push(id); ord.set(id, o); }
+                        postings.push(o);
+                    }
+                    offsets.push(postings.length);
+                }
+            }
+            if (!node.leaf && node.children[node.n]) visit(node.children[node.n]);
+        };
+        if (this._root) visit(this._root);
+
+        return {
+            keys: allNumbers ? Float64Array.from(keys) : keys,
+            offsets: Int32Array.from(offsets),
+            postings: Int32Array.from(postings),
+            docIds
+        };
+    }
+
+    /**
+     * Restore from toPersistable() output. Returns null if the shape is not recognised.
+     * @param {object} p
+     * @param {number} [order=4]
+     * @returns {BTreeIndex|null}
+     */
+    static fromPersistable(p, order = 4) {
+        if (!p || !p.keys || !p.offsets || !p.postings || !Array.isArray(p.docIds)) return null;
+        const keys = p.keys;
+        const offsets = p.offsets instanceof Int32Array ? p.offsets : Int32Array.from(p.offsets);
+        const postings = p.postings instanceof Int32Array ? p.postings : Int32Array.from(p.postings);
+        const docIds = p.docIds;
+        const n = offsets.length - 1;
+        if (n < 0 || keys.length < n) return null;
+        return BTreeIndex._bulkLoad(n, i => keys[i], i => {
+            const set = new Set();
+            const end = offsets[i + 1];
+            for (let j = offsets[i]; j < end; j++) set.add(docIds[postings[j]]);
+            return set;
+        }, order);
+    }
+
+    /**
+     * O(n) bottom-up bulk load from n entries given by accessors (each entry is
+     * read exactly once). Builds leaf nodes from the sorted data, then internal
+     * levels from pre-extracted separators — no individual insert() calls.
+     *
+     * The loader trusts the order of its input, but verifies it in one linear
+     * pass: entries persisted under an older comparator (or a damaged blob)
+     * are sorted and merged instead of being built into an unsearchable tree.
+     * @private
+     */
+    static _bulkLoad(n, keyAt, setAt, order = 4) {
         const tree = new BTreeIndex(order);
-        if (entries.length === 0) return tree;
+        if (n === 0) return tree;
 
         const maxKeys = 2 * order - 1;
 
-        // Filter out null/undefined keys and count total values for _size
-        let clean = [];
-        let totalSize = 0;
-        for (let i = 0; i < entries.length; i++) {
-            if (entries[i][0] !== undefined && entries[i][0] !== null) {
-                clean.push(entries[i]);
-                totalSize += entries[i][1].length;
-            }
-        }
-
-        if (clean.length === 0) return tree;
-
-        // The loader trusts the order of its input. Entries persisted under an
-        // older comparator (or a damaged blob) may violate it: detect that in
-        // one linear pass and sort + merge duplicates instead of building an
-        // unsearchable tree.
         let sorted = true;
-        for (let i = 1; i < clean.length; i++) {
-            if (_btreeCmp(clean[i - 1][0], clean[i][0]) >= 0) { sorted = false; break; }
+        for (let i = 1; i < n; i++) {
+            if (_btreeCmp(keyAt(i - 1), keyAt(i)) >= 0) { sorted = false; break; }
         }
         if (!sorted) {
-            clean.sort((x, y) => _btreeCmp(x[0], y[0]));
+            const entries = new Array(n);
+            for (let i = 0; i < n; i++) entries[i] = [keyAt(i), setAt(i)];
+            entries.sort((x, y) => _btreeCmp(x[0], y[0]));
             const merged = [];
-            for (const entry of clean) {
+            for (const entry of entries) {
                 const last = merged[merged.length - 1];
                 if (last && _btreeCmp(last[0], entry[0]) === 0) {
-                    last[1] = Array.from(new Set([...last[1], ...entry[1]]));
+                    for (const v of entry[1]) last[1].add(v);
                 } else {
-                    merged.push([entry[0], Array.from(entry[1])]);
+                    merged.push(entry);
                 }
             }
-            clean = merged;
-            totalSize = 0;
-            for (const entry of clean) totalSize += entry[1].length;
+            n = merged.length;
+            keyAt = i => merged[i][0];
+            setAt = i => merged[i][1];
         }
+
+        let totalSize = 0;
 
         // ---------------------------------------------------------------
         // Step 1: Build leaf nodes AND pre-extract inter-leaf separators.
         //
         // In a B-tree (not B+) some keys live at internal nodes. We decide
         // up-front which entries become leaf data and which become separator
-        // keys for parent nodes. This avoids the old promote-and-shift
-        // approach which orphaned subtrees when children were non-leaf.
+        // keys for parent nodes.
         //
         // Layout: L0  S0  L1  S1  ...  S(n-2)  L(n-1)
         //         ↑leaf  ↑sep  ↑leaf          ↑last leaf (no trailing sep)
         // ---------------------------------------------------------------
 
-        // How many leaves do we need?
         // N entries = numLeaves * leafEntries + (numLeaves - 1) separators
-        // N = numLeaves * fill + numLeaves - 1 = numLeaves * (fill + 1) - 1
-        // numLeaves = ceil((N + 1) / (maxKeys + 1))
-        const numLeaves = clean.length <= maxKeys
-            ? 1
-            : Math.ceil((clean.length + 1) / (maxKeys + 1));
+        const numLeaves = n <= maxKeys ? 1 : Math.ceil((n + 1) / (maxKeys + 1));
 
         // Distribute entries among leaves as evenly as possible
-        const totalLeafEntries = clean.length - (numLeaves - 1); // subtract separator slots
+        const totalLeafEntries = n - (numLeaves - 1);
         const basePerLeaf = Math.floor(totalLeafEntries / numLeaves);
         const extraLeaves = totalLeafEntries - basePerLeaf * numLeaves;
 
         const leaves = [];
-        const separators = [];
+        const separators = []; // entry indices
         let pos = 0;
 
         for (let li = 0; li < numLeaves; li++) {
@@ -2294,16 +2370,18 @@ class BTreeIndex {
             const node = new BTreeNode(order, true);
 
             for (let j = 0; j < count; j++) {
-                const [key, values] = clean[pos++];
-                node.keys[j] = key;
-                node.values[j] = new Set(values);
+                const set = setAt(pos);
+                node.keys[j] = keyAt(pos);
+                node.values[j] = set;
                 node.n++;
+                totalSize += set.size;
+                pos++;
             }
             leaves.push(node);
 
             // Extract separator between this leaf and the next (not after the last)
             if (li < numLeaves - 1) {
-                separators.push(clean[pos++]);
+                separators.push(pos++);
             }
         }
 
@@ -2331,11 +2409,13 @@ class BTreeIndex {
                 const parent = new BTreeNode(order, false);
                 parent.children[0] = level[ci];
                 for (let j = 1; j < count; j++) {
-                    const [sepKey, sepValues] = seps[ci + j - 1];
-                    parent.keys[j - 1] = sepKey;
-                    parent.values[j - 1] = new Set(sepValues);
+                    const sepIdx = seps[ci + j - 1];
+                    const set = setAt(sepIdx);
+                    parent.keys[j - 1] = keyAt(sepIdx);
+                    parent.values[j - 1] = set;
                     parent.children[j] = level[ci + j];
                     parent.n++;
+                    totalSize += set.size;
                 }
                 ci += count;
                 parents.push(parent);
@@ -2354,101 +2434,107 @@ class BTreeIndex {
 }
 
 // ========================
-// Text Index (Fixed CJK)
+// Text Index (typed postings)
 // ========================
 
+/**
+ * Word-character table for the ASCII tokenizer: letters, digits and '_' are
+ * word characters (1); everything else breaks a token (0). Lower-casing is
+ * done on the char code (A–Z → a–z) so the hot loop never touches strings.
+ */
+const _WORD_CHAR = new Uint8Array(128);
+for (let c = 48; c <= 57; c++) _WORD_CHAR[c] = 1;   // 0-9
+for (let c = 65; c <= 90; c++) _WORD_CHAR[c] = 1;   // A-Z
+for (let c = 97; c <= 122; c++) _WORD_CHAR[c] = 1;  // a-z
+_WORD_CHAR[95] = 1;                                  // _
+
+/**
+ * Inverted index over document ordinals.
+ *
+ * Layout (the asm.js lesson: integers in typed arrays, objects only at the
+ * edges):
+ *   - every document gets a small integer ordinal; `_docIds` maps it back
+ *   - each token owns a SORTED Int32Array of ordinals (a "posting list")
+ *   - a search intersects posting lists smallest-first with a merge or a
+ *     binary probe, then translates the surviving ordinals to ids once
+ *   - the persisted form is one Int32Array of all postings plus offsets, so
+ *     restoring is a memcpy and a Map build rather than millions of Set inserts
+ *
+ * Removal re-tokenizes the document's old text (the index manager always has
+ * it), so no per-document forward map is kept in memory or on disk.
+ */
 class TextIndex {
     constructor() {
-        this._invertedIndex = new Map();
-        this._docTokens = new Map();
+        this._postings = new Map();  // token → { arr: Int32Array, len: number, shared: boolean }
+        this._docIds = [];           // ordinal → docId (null when freed)
+        this._ordinal = new Map();   // docId → ordinal
+        this._free = [];             // freed ordinals for reuse
+        this._count = 0;
         this._segmenter = typeof Intl !== 'undefined' && Intl.Segmenter ?
             new Intl.Segmenter(undefined, { granularity: 'word' }) : null;
     }
 
-    addDocument(text, docId) {
-        if (typeof text !== 'string') return;
-        const tokens = this._tokenize(text);
-        this._docTokens.set(docId, new Set(tokens));
+    /** Bump when tokenization changes: persisted indexes built with another version are rebuilt. */
+    static get TOKENIZER_VERSION() { return 2; }
 
-        for (const token of tokens) {
-            if (!this._invertedIndex.has(token)) {
-                this._invertedIndex.set(token, new Set());
-            }
-            this._invertedIndex.get(token).add(docId);
-        }
-    }
+    // ---- Tokenization ----
 
-    removeDocument(docId) {
-        const tokens = this._docTokens.get(docId);
-        if (!tokens) return;
-
-        for (const token of tokens) {
-            const docs = this._invertedIndex.get(token);
-            if (docs) {
-                docs.delete(docId);
-                if (docs.size === 0) {
-                    this._invertedIndex.delete(token);
-                }
-            }
-        }
-        this._docTokens.delete(docId);
-    }
-
-    updateDocument(docId, newText) {
-        this.removeDocument(docId);
-        this.addDocument(newText, docId);
-    }
-
-    search(query) {
-        const tokens = this._tokenize(query);
-        if (tokens.length === 0) return [];
-
-        let results = null;
-        for (const token of tokens) {
-            const docs = this._invertedIndex.get(token);
-            if (!docs || docs.size === 0) {
-                return [];
-            }
-
-            if (results === null) {
-                results = new Set(docs);
-            } else {
-                // Direct Set intersection: always iterate the smaller set
-                if (results.size <= docs.size) {
-                    const intersection = new Set();
-                    for (const id of results) {
-                        if (docs.has(id)) intersection.add(id);
-                    }
-                    results = intersection;
-                } else {
-                    const intersection = new Set();
-                    for (const id of docs) {
-                        if (results.has(id)) intersection.add(id);
-                    }
-                    results = intersection;
-                }
-                if (results.size === 0) return [];
-            }
-        }
-
-        return results ? Array.from(results) : [];
-    }
-
+    /**
+     * ASCII text is scanned by char code with a lookup table (no regex, no
+     * string lower-casing, no segmenter); anything with a non-ASCII character
+     * goes through Intl.Segmenter so CJK and accented words are still words.
+     * Single ASCII letters/digits are dropped; a single CJK character is kept.
+     */
     _tokenize(text) {
         if (typeof text !== 'string') text = text == null ? '' : String(text);
+        const n = text.length;
+        const tokens = [];
+        let start = -1;
+        let ascii = true;
+
+        for (let i = 0; i < n; i++) {
+            const c = text.charCodeAt(i);
+            if (c > 127) { ascii = false; break; }
+            if (_WORD_CHAR[c] === 1) {
+                if (start < 0) start = i;
+            } else if (start >= 0) {
+                if (i - start > 1) tokens.push(TextIndex._lowerAscii(text, start, i));
+                start = -1;
+            }
+        }
+        if (ascii) {
+            if (start >= 0 && n - start > 1) tokens.push(TextIndex._lowerAscii(text, start, n));
+            return tokens;
+        }
+
+        // Non-ASCII: full Unicode word segmentation
         const lower = text.toLowerCase();
-        let tokens;
+        let words;
         if (this._segmenter) {
-            tokens = [];
+            words = [];
             for (const seg of this._segmenter.segment(lower)) {
-                if (seg.isWordLike) tokens.push(seg.segment);
+                if (seg.isWordLike) words.push(seg.segment);
             }
         } else {
-            // Unicode-aware fallback (the old \w-based split dropped every non-ASCII word)
-            tokens = lower.match(/[\p{L}\p{N}_]+/gu) || [];
+            words = lower.match(/[\p{L}\p{N}_]+/gu) || [];
         }
-        // Single ASCII letters/digits are noise; a single CJK character is a word.
-        return tokens.filter(t => t.length > 1 || t.charCodeAt(0) > 0x7f);
+        const out = [];
+        for (let i = 0; i < words.length; i++) {
+            const w = words[i];
+            if (w.length > 1 || w.charCodeAt(0) > 0x7f) out.push(w);
+        }
+        return out;
+    }
+
+    /** Lower-case an ASCII slice without allocating an intermediate string per character. */
+    static _lowerAscii(text, start, end) {
+        let needsLower = false;
+        for (let i = start; i < end; i++) {
+            const c = text.charCodeAt(i);
+            if (c >= 65 && c <= 90) { needsLower = true; break; }
+        }
+        const slice = text.slice(start, end);
+        return needsLower ? slice.toLowerCase() : slice;
     }
 
     /** Tokenize with the same rules the index uses (so $search scans agree with the index). */
@@ -2456,57 +2542,276 @@ class TextIndex {
         return _sharedTextTokenizer._tokenize(text);
     }
 
-    get size() {
-        return this._docTokens.size;
+    /** Unique tokens of a text, in first-seen order. */
+    _uniqueTokens(text) {
+        const tokens = this._tokenize(text);
+        if (tokens.length < 2) return tokens;
+        const seen = new Set();
+        const out = [];
+        for (let i = 0; i < tokens.length; i++) {
+            const t = tokens[i];
+            if (!seen.has(t)) { seen.add(t); out.push(t); }
+        }
+        return out;
+    }
+
+    // ---- Postings ----
+
+    _postingInsert(token, ord) {
+        let p = this._postings.get(token);
+        if (p === undefined) {
+            p = { arr: new Int32Array(4), len: 0, shared: false };
+            this._postings.set(token, p);
+        }
+        const arr = p.arr;
+        const len = p.len;
+        // Fast path: appending in ordinal order
+        if (len === 0 || arr[len - 1] < ord) {
+            if (len === arr.length || p.shared) this._grow(p, len + 1);
+            p.arr[len] = ord;
+            p.len = len + 1;
+            return;
+        }
+        let lo = 0, hi = len;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (arr[mid] < ord) lo = mid + 1; else hi = mid;
+        }
+        if (lo < len && arr[lo] === ord) return; // already present
+        if (len === arr.length || p.shared) this._grow(p, len + 1);
+        p.arr.copyWithin(lo + 1, lo, len);
+        p.arr[lo] = ord;
+        p.len = len + 1;
+    }
+
+    _postingRemove(token, ord) {
+        const p = this._postings.get(token);
+        if (p === undefined) return;
+        const arr = p.arr;
+        let lo = 0, hi = p.len;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (arr[mid] < ord) lo = mid + 1; else hi = mid;
+        }
+        if (lo >= p.len || arr[lo] !== ord) return;
+        if (p.shared) this._grow(p, p.len); // copy out of the shared restore buffer before mutating
+        p.arr.copyWithin(lo, lo + 1, p.len);
+        p.len--;
+        if (p.len === 0) this._postings.delete(token);
+    }
+
+    /** Give a posting list its own buffer with room for at least `min` entries. */
+    _grow(p, min) {
+        let cap = p.arr.length;
+        if (cap < 4) cap = 4;
+        while (cap < min) cap = cap * 2;
+        if (p.shared) cap = Math.max(cap, min + (min >>> 2));
+        const bigger = new Int32Array(cap);
+        bigger.set(p.len === p.arr.length ? p.arr : p.arr.subarray(0, p.len));
+        p.arr = bigger;
+        p.shared = false;
+    }
+
+    // ---- Documents ----
+
+    addDocument(text, docId) {
+        if (typeof text !== 'string') return;
+        let ord = this._ordinal.get(docId);
+        if (ord === undefined) {
+            ord = this._free.length > 0 ? this._free.pop() : this._docIds.length;
+            this._docIds[ord] = docId;
+            this._ordinal.set(docId, ord);
+            this._count++;
+        }
+        const tokens = this._uniqueTokens(text);
+        for (let i = 0; i < tokens.length; i++) this._postingInsert(tokens[i], ord);
     }
 
     /**
-     * Export index state for persistence.
-     * Only the inverted index is stored — _docTokens is derived on restore.
-     * Format: { invertedIndex: [[token, [docId, ...]], ...] }
+     * Remove a document. Pass the text it was indexed with; without it every
+     * posting list has to be scanned (correct, but O(total postings)).
+     */
+    removeDocument(docId, text) {
+        const ord = this._ordinal.get(docId);
+        if (ord === undefined) return;
+        if (typeof text === 'string') {
+            const tokens = this._uniqueTokens(text);
+            for (let i = 0; i < tokens.length; i++) this._postingRemove(tokens[i], ord);
+        } else {
+            for (const token of Array.from(this._postings.keys())) this._postingRemove(token, ord);
+        }
+        this._docIds[ord] = null;
+        this._ordinal.delete(docId);
+        this._free.push(ord);
+        this._count--;
+    }
+
+    updateDocument(docId, newText, oldText) {
+        if (this._ordinal.has(docId)) this.removeDocument(docId, oldText);
+        if (typeof newText === 'string') this.addDocument(newText, docId);
+    }
+
+    // ---- Search ----
+
+    /** Document ids containing every token of `query`. */
+    search(query) {
+        const tokens = this._uniqueTokens(query);
+        if (tokens.length === 0) return [];
+
+        const lists = [];
+        for (let i = 0; i < tokens.length; i++) {
+            const p = this._postings.get(tokens[i]);
+            if (p === undefined || p.len === 0) return [];
+            lists.push(p);
+        }
+        // Smallest list first: the intersection can never be larger than it,
+        // and every later list is probed rather than walked when it is much bigger.
+        if (lists.length > 1) lists.sort((a, b) => a.len - b.len);
+
+        let cur = lists[0].arr;
+        let curLen = lists[0].len;
+        let out = null;
+        for (let k = 1; k < lists.length && curLen > 0; k++) {
+            if (out === null) out = new Int32Array(curLen);
+            curLen = TextIndex._intersect(cur, curLen, lists[k].arr, lists[k].len, out);
+            cur = out;
+        }
+
+        const ids = new Array(curLen);
+        const docIds = this._docIds;
+        for (let i = 0; i < curLen; i++) ids[i] = docIds[cur[i]];
+        return ids;
+    }
+
+    /** out ← a ∩ b (both sorted); returns the result length. */
+    static _intersect(a, aLen, b, bLen, out) {
+        let n = 0;
+        if (bLen > (aLen << 5)) {
+            // b is far larger: binary-probe each element of a
+            let lo = 0;
+            for (let i = 0; i < aLen; i++) {
+                const v = a[i];
+                let l = lo, h = bLen;
+                while (l < h) {
+                    const mid = (l + h) >>> 1;
+                    if (b[mid] < v) l = mid + 1; else h = mid;
+                }
+                if (l < bLen && b[l] === v) { out[n++] = v; }
+                lo = l;
+            }
+            return n;
+        }
+        let i = 0, j = 0;
+        while (i < aLen && j < bLen) {
+            const x = a[i], y = b[j];
+            if (x < y) i++;
+            else if (x > y) j++;
+            else { out[n++] = x; i++; j++; }
+        }
+        return n;
+    }
+
+    get size() {
+        return this._count;
+    }
+
+    clear() {
+        this._postings.clear();
+        this._docIds = [];
+        this._ordinal.clear();
+        this._free = [];
+        this._count = 0;
+    }
+
+    // ---- Persistence ----
+
+    /**
+     * Export: all posting lists concatenated into one Int32Array.
+     * Format: { tokens, offsets: Int32Array(t+1), postings: Int32Array, docIds, tokv }
      * @returns {Object}
      */
     toSerializable() {
-        const invertedIndex = [];
-        for (const [token, docIds] of this._invertedIndex) {
-            invertedIndex.push([token, Array.from(docIds)]);
+        const tokens = new Array(this._postings.size);
+        const offsets = new Int32Array(this._postings.size + 1);
+        let total = 0, i = 0;
+        for (const [token, p] of this._postings) {
+            tokens[i] = token;
+            offsets[i] = total;
+            total += p.len;
+            i++;
         }
-        return { invertedIndex };
+        offsets[i] = total;
+        const postings = new Int32Array(total);
+        i = 0;
+        for (const p of this._postings.values()) {
+            postings.set(p.len === p.arr.length ? p.arr : p.arr.subarray(0, p.len), offsets[i]);
+            i++;
+        }
+        return { tokens, offsets, postings, docIds: this._docIds.slice(), tokv: TextIndex.TOKENIZER_VERSION };
     }
 
     /**
-     * Restore a TextIndex from persisted data.
-     * Rebuilds both _invertedIndex and _docTokens from the serialized inverted index.
-     * @param {Object} data - { invertedIndex: [[token, [docId, ...]], ...] }
+     * Restore. New-format data shares one buffer for every posting list until
+     * a list is mutated. Old-format data ({ invertedIndex }) is converted
+     * best-effort; the index manager prefers rebuilding those.
+     * @param {Object} data
      * @returns {TextIndex}
      */
     static fromSerialized(data) {
         const idx = new TextIndex();
-        if (!data || !Array.isArray(data.invertedIndex)) return idx;
+        if (!data) return idx;
 
-        for (const [token, docIds] of data.invertedIndex) {
-            const docSet = new Set(docIds);
-            idx._invertedIndex.set(token, docSet);
-            // Derive _docTokens from inverted index
-            for (const docId of docIds) {
-                if (!idx._docTokens.has(docId)) idx._docTokens.set(docId, new Set());
-                idx._docTokens.get(docId).add(token);
+        if (data.postings && data.offsets && Array.isArray(data.tokens) && Array.isArray(data.docIds)) {
+            const postings = data.postings instanceof Int32Array ? data.postings : Int32Array.from(data.postings);
+            const offsets = data.offsets instanceof Int32Array ? data.offsets : Int32Array.from(data.offsets);
+            idx._docIds = data.docIds.slice();
+            for (let ord = 0; ord < idx._docIds.length; ord++) {
+                const id = idx._docIds[ord];
+                if (id === null || id === undefined) { idx._docIds[ord] = null; idx._free.push(ord); }
+                else { idx._ordinal.set(id, ord); idx._count++; }
+            }
+            for (let i = 0; i < data.tokens.length; i++) {
+                const start = offsets[i], end = offsets[i + 1];
+                if (end > start) {
+                    idx._postings.set(data.tokens[i], { arr: postings.subarray(start, end), len: end - start, shared: true });
+                }
+            }
+            return idx;
+        }
+
+        if (Array.isArray(data.invertedIndex)) {
+            for (const [token, docIds] of data.invertedIndex) {
+                for (const docId of docIds) {
+                    let ord = idx._ordinal.get(docId);
+                    if (ord === undefined) {
+                        ord = idx._docIds.length;
+                        idx._docIds.push(docId);
+                        idx._ordinal.set(docId, ord);
+                        idx._count++;
+                    }
+                    idx._postingInsert(token, ord);
+                }
             }
         }
         return idx;
     }
 
     /**
-     * Verify index integrity. TextIndex is always healthy if it loaded.
+     * Verify index integrity: every posting must reference a live ordinal.
      * @returns {{ healthy: boolean, issues: Array, requiresRebuild: boolean }}
      */
     verify() {
         const issues = [];
-        // Cross-check: every docId in _invertedIndex must appear in _docTokens
-        for (const [token, docIds] of this._invertedIndex) {
-            for (const docId of docIds) {
-                if (!this._docTokens.has(docId)) {
-                    issues.push(`Token '${token}' references unknown docId '${docId}'`);
+        for (const [token, p] of this._postings) {
+            for (let i = 0; i < p.len; i++) {
+                const ord = p.arr[i];
+                if (ord < 0 || ord >= this._docIds.length || this._docIds[ord] === null) {
+                    issues.push(`Token '${token}' references a freed ordinal ${ord}`);
+                    break;
+                }
+                if (i > 0 && p.arr[i - 1] >= ord) {
+                    issues.push(`Posting list for '${token}' is not sorted`);
+                    break;
                 }
             }
         }
@@ -2517,50 +2822,190 @@ class TextIndex {
         };
     }
 }
-
 const _sharedTextTokenizer = new TextIndex();
 
 // ========================
-// Geo Index (QuadTree)
+// Geo Index (typed-array grid)
 // ========================
 
+/**
+ * Points live in two Float64Arrays plus an id table — no object per point, no
+ * pointer chasing. Queries run a branch-light bounding-box pass over a cell
+ * range of a lazily built grid (CSR: sorted cell keys + start offsets +
+ * point order), or over the whole arrays when the box would touch more cells
+ * than that saves. The grid is rebuilt with an integer radix sort the first
+ * time it is queried after a write.
+ *
+ * Persisted form is unchanged from earlier versions:
+ * { coords: Float64Array([lng0, lat0, lng1, lat1, ...]), docIds: [...] }.
+ */
 class GeoIndex {
     constructor() {
-        this._tree = new QuadTree({x: 0, y: 0, w: 180, h: 90});
-        this._size = 0;
-        // Coordinate lookup: docId → {x, y} for O(log n) targeted removal
-        this._pointLookup = new Map();
+        this._lat = new Float64Array(64);
+        this._lng = new Float64Array(64);
+        this._ids = new Array(64);
+        this._n = 0;
+        this._pos = new Map();   // docId → slot
+        this._grid = null;       // { keys: Int32Array, starts: Int32Array, order: Int32Array }
+        this._dirty = false;
+        // Reused query scratch (grown on demand)
+        this._qIdx = new Int32Array(256);
+        this._qDist = new Float64Array(256);
+    }
+
+    /** Grid cell size in degrees (~5.5 km of latitude). */
+    static get CELL_DEG() { return 0.05; }
+    static get _COLS() { return 8192; } // > 360 / CELL_DEG, so key = row * COLS + col fits an int32
+
+    _ensureCapacity(n) {
+        if (n <= this._lat.length) return;
+        let cap = this._lat.length;
+        while (cap < n) cap = cap * 2;
+        const lat = new Float64Array(cap); lat.set(this._lat.subarray(0, this._n)); this._lat = lat;
+        const lng = new Float64Array(cap); lng.set(this._lng.subarray(0, this._n)); this._lng = lng;
+        this._ids.length = cap;
     }
 
     addPoint(coords, docId) {
         if (!coords || typeof coords.lat !== 'number' || typeof coords.lng !== 'number') {
             return;
         }
-        if (this._pointLookup.has(docId)) this.removePoint(docId); // idempotent re-add
-        this._tree.insert({x: coords.lng, y: coords.lat, data: docId});
-        this._pointLookup.set(docId, { x: coords.lng, y: coords.lat });
-        this._size++;
+        const existing = this._pos.get(docId);
+        if (existing !== undefined) {
+            this._lat[existing] = coords.lat;
+            this._lng[existing] = coords.lng;
+            this._dirty = true;
+            return;
+        }
+        const i = this._n;
+        this._ensureCapacity(i + 1);
+        this._lat[i] = coords.lat;
+        this._lng[i] = coords.lng;
+        this._ids[i] = docId;
+        this._pos.set(docId, i);
+        this._n = i + 1;
+        this._dirty = true;
     }
 
     removePoint(docId) {
-        const coords = this._pointLookup.get(docId);
-        let removed;
-        if (coords) {
-            // Targeted removal: navigate to the correct quad and remove there
-            removed = this._tree.removeAt(coords.x, coords.y, docId) || this._tree.remove(docId);
-            this._pointLookup.delete(docId);
-        } else {
-            // Fallback: full-tree scan (shouldn't happen if data is consistent)
-            removed = this._tree.remove(docId);
+        const i = this._pos.get(docId);
+        if (i === undefined) return false;
+        const last = this._n - 1;
+        if (i !== last) {
+            // swap-remove keeps the arrays dense
+            this._lat[i] = this._lat[last];
+            this._lng[i] = this._lng[last];
+            this._ids[i] = this._ids[last];
+            this._pos.set(this._ids[i], i);
         }
-        if (removed && this._size > 0) this._size--;
-        return removed;
+        this._ids[last] = undefined;
+        this._n = last;
+        this._pos.delete(docId);
+        this._dirty = true;
+        return true;
     }
 
     updatePoint(docId, newCoords) {
-        this.removePoint(docId);
         this.addPoint(newCoords, docId);
     }
+
+    // ---- Grid ----
+
+    static _cellRow(lat) { return Math.floor((lat + 90) / GeoIndex.CELL_DEG) | 0; }
+    static _cellCol(lng) { return Math.floor((lng + 180) / GeoIndex.CELL_DEG) | 0; }
+
+    _buildGrid() {
+        const n = this._n;
+        const keys = new Int32Array(n);
+        const lat = this._lat, lng = this._lng, cell = GeoIndex.CELL_DEG, cols = GeoIndex._COLS;
+        for (let i = 0; i < n; i++) {
+            keys[i] = (Math.floor((lat[i] + 90) / cell) | 0) * cols + (Math.floor((lng[i] + 180) / cell) | 0);
+        }
+        const order = GeoIndex._radixSortIndices(keys, n);
+
+        // CSR: unique keys in sorted order + start offset of each key's run
+        let unique = 0;
+        for (let i = 0; i < n; i++) if (i === 0 || keys[order[i]] !== keys[order[i - 1]]) unique++;
+        const gkeys = new Int32Array(unique);
+        const starts = new Int32Array(unique + 1);
+        let u = 0;
+        for (let i = 0; i < n; i++) {
+            if (i === 0 || keys[order[i]] !== keys[order[i - 1]]) { gkeys[u] = keys[order[i]]; starts[u] = i; u++; }
+        }
+        starts[unique] = n;
+        this._grid = { keys: gkeys, starts, order };
+        this._dirty = false;
+    }
+
+    /** Indices 0..n-1 ordered by keys[i] — LSD radix sort, 2 passes of 16 bits, integer-only. */
+    static _radixSortIndices(keys, n) {
+        let src = new Int32Array(n);
+        let dst = new Int32Array(n);
+        for (let i = 0; i < n; i++) src[i] = i;
+        const count = new Int32Array(65537);
+        for (let pass = 0; pass < 2; pass++) {
+            const shift = pass << 4;
+            count.fill(0);
+            for (let i = 0; i < n; i++) count[((keys[src[i]] >>> shift) & 0xffff) + 1]++;
+            for (let b = 0; b < 65536; b++) count[b + 1] += count[b];
+            for (let i = 0; i < n; i++) {
+                const s = src[i];
+                dst[count[(keys[s] >>> shift) & 0xffff]++] = s;
+            }
+            const tmp = src; src = dst; dst = tmp;
+        }
+        return src;
+    }
+
+    _findCell(key) {
+        const keys = this._grid.keys;
+        let lo = 0, hi = keys.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (keys[mid] < key) lo = mid + 1; else hi = mid;
+        }
+        return lo < keys.length && keys[lo] === key ? lo : -1;
+    }
+
+    /**
+     * Run `visit(i)` for every point whose slot could lie in the box. Decides
+     * between the grid and a linear scan by how many cells the box covers.
+     */
+    _forCandidates(minLat, maxLat, minLng, maxLng, visit) {
+        const n = this._n;
+        if (n === 0) return;
+        const rows = GeoIndex._cellRow(maxLat) - GeoIndex._cellRow(minLat) + 1;
+        const colsN = GeoIndex._cellCol(maxLng) - GeoIndex._cellCol(minLng) + 1;
+        const cells = rows * colsN;
+
+        if (n < 512 || cells > (n >> 3) || cells > 65536) {
+            for (let i = 0; i < n; i++) visit(i);
+            return;
+        }
+        if (this._dirty || this._grid === null) this._buildGrid();
+        const grid = this._grid;
+        const r0 = GeoIndex._cellRow(minLat), r1 = GeoIndex._cellRow(maxLat);
+        const c0 = GeoIndex._cellCol(minLng), c1 = GeoIndex._cellCol(maxLng);
+        for (let r = r0; r <= r1; r++) {
+            for (let c = c0; c <= c1; c++) {
+                const k = this._findCell(r * GeoIndex._COLS + c);
+                if (k < 0) continue;
+                const end = grid.starts[k + 1];
+                for (let j = grid.starts[k]; j < end; j++) visit(grid.order[j]);
+            }
+        }
+    }
+
+    _scratch(k) {
+        if (k >= this._qIdx.length) {
+            let cap = this._qIdx.length;
+            while (cap <= k) cap = cap * 2;
+            const idx = new Int32Array(cap); idx.set(this._qIdx); this._qIdx = idx;
+            const dist = new Float64Array(cap); dist.set(this._qDist); this._qDist = dist;
+        }
+    }
+
+    // ---- Queries ----
 
     /**
      * Document ids within `maxDistance` METERS of `center`, nearest first.
@@ -2572,113 +3017,132 @@ class GeoIndex {
         if (!_isGeoPoint(center) || !(maxDistance >= 0)) return [];
 
         // Bounding box in degrees: 1° of latitude ≈ 111.32 km everywhere, but a
-        // degree of longitude shrinks with cos(latitude). Pad by 2% so the
-        // box (and the fast reject below) never excludes a true hit.
+        // degree of longitude shrinks with cos(latitude). Pad by 2% so the box
+        // (and the fast reject below) never excludes a true hit.
         const latDeg = maxDistance === Infinity ? 180 : (maxDistance / 111320) * 1.02;
         const cosLat = Math.max(Math.cos(center.lat * Math.PI / 180), 1e-6);
         const lngDeg = Math.min(latDeg / cosLat, 360);
-        const range = { x: center.lng, y: center.lat, w: lngDeg, h: latDeg };
-
-        const candidates = this._tree.query(range);
-        const results = [];
+        const clat = center.lat, clng = center.lng;
+        const minLat = clat - latDeg, maxLat = clat + latDeg;
+        const minLng = clng - lngDeg, maxLng = clng + lngDeg;
         const threshSq = latDeg * latDeg;
+        const lat = this._lat, lng = this._lng;
 
-        for (const p of candidates) {
-            const dx = (p.x - center.lng) * cosLat; // scale longitude to "latitude degrees"
-            const dy = p.y - center.lat;
-            if (dx * dx + dy * dy > threshSq) continue; // cheap rejection before the trig
+        // Haversine with the centre's trig hoisted out of the loop and no
+        // per-candidate object: sin²(Δlat/2) + cos(lat1)·cos(lat2)·sin²(Δlng/2)
+        const RAD = Math.PI / 180;
+        const clatRad = clat * RAD, clngRad = clng * RAD;
+        const cosClat = Math.cos(clatRad);
+        const qIdx = this._qIdx, qDist = this._qDist;
 
-            const distance = _haversineMeters(center, { lat: p.y, lng: p.x });
+        let k = 0;
+        this._forCandidates(minLat, maxLat, minLng, maxLng, (i) => {
+            const y = lat[i], x = lng[i];
+            if (y < minLat || y > maxLat || x < minLng || x > maxLng) return;
+            const dx = (x - clng) * cosLat; // scale longitude to "latitude degrees"
+            const dy = y - clat;
+            if (dx * dx + dy * dy > threshSq) return; // cheap rejection before the trig
+            const sLat = Math.sin((y * RAD - clatRad) * 0.5);
+            const sLng = Math.sin((x * RAD - clngRad) * 0.5);
+            const h = sLat * sLat + cosClat * Math.cos(y * RAD) * sLng * sLng;
+            const distance = 12742000 * Math.asin(Math.sqrt(h < 0 ? 0 : (h > 1 ? 1 : h)));
             if (distance <= maxDistance) {
-                results.push({ docId: p.data, distance });
+                if (k === this._qIdx.length) this._scratch(k);
+                this._qIdx[k] = i;
+                this._qDist[k] = distance;
+                k++;
             }
-        }
+        });
 
-        return results.sort((a, b) => a.distance - b.distance)
-            .map(r => r.docId);
+        if (k === 0) return [];
+        // Order by distance with a native typed-array sort: each key packs the
+        // distance at 1/16 m resolution (29 bits) above the result index (24 bits).
+        const keys = new Float64Array(k);
+        const idx = this._qIdx, dist = this._qDist;
+        for (let i = 0; i < k; i++) keys[i] = Math.round(dist[i] * 16) * 16777216 + i;
+        keys.sort();
+        const ids = new Array(k);
+        for (let i = 0; i < k; i++) ids[i] = this._ids[idx[keys[i] % 16777216]];
+        return ids;
     }
 
+    /**
+     * Document ids inside a bounding box { minLat, maxLat, minLng, maxLng }.
+     * @returns {Array<string>}
+     */
     findWithin(bounds) {
-        // QuadTree query usually takes center/width/height, need conversion if strict bounding box
-        // Approximate for now using query
-        const w = (bounds.maxLng - bounds.minLng) / 2;
-        const h = (bounds.maxLat - bounds.minLat) / 2;
-        const x = bounds.minLng + w;
-        const y = bounds.minLat + h;
-
-        const candidates = this._tree.query({x, y, w, h});
-        return candidates.map(p => p.data);
+        if (!bounds) return [];
+        const minLat = +bounds.minLat, maxLat = +bounds.maxLat, minLng = +bounds.minLng, maxLng = +bounds.maxLng;
+        if (!(minLat <= maxLat) || !(minLng <= maxLng)) return [];
+        const lat = this._lat, lng = this._lng;
+        const ids = [];
+        this._forCandidates(minLat, maxLat, minLng, maxLng, (i) => {
+            const y = lat[i], x = lng[i];
+            if (y >= minLat && y <= maxLat && x >= minLng && x <= maxLng) ids.push(this._ids[i]);
+        });
+        return ids;
     }
 
-    /** Distance in meters (was kilometers before 0.15). */
+    /** Distance in meters. */
     _haversine(coord1, coord2) {
         return _haversineMeters(coord1, coord2);
     }
 
-    _toRad(deg) {
-        return deg * (Math.PI / 180);
+    get size() {
+        return this._n;
     }
 
-    get size() {
-        return this._size;
+    clear() {
+        this._n = 0;
+        this._ids = new Array(64);
+        this._lat = new Float64Array(64);
+        this._lng = new Float64Array(64);
+        this._pos.clear();
+        this._grid = null;
+        this._dirty = false;
     }
+
+    // ---- Persistence ----
 
     /**
-     * Export all points for persistence.
-     * Uses Float64Array for coordinates (TurboSerial handles TypedArrays natively).
+     * Export all points for persistence (TurboSerial handles TypedArrays natively).
      * Format: { coords: Float64Array([lng0, lat0, lng1, lat1, ...]), docIds: [id0, id1, ...] }
      * @returns {Object}
      */
     toSerializable() {
-        const points = [];
-        this._collectAllPoints(this._tree, points);
-
-        const coords = new Float64Array(points.length * 2);
-        const docIds = new Array(points.length);
-
-        for (let i = 0; i < points.length; i++) {
-            coords[i * 2]     = points[i].x; // lng
-            coords[i * 2 + 1] = points[i].y; // lat
-            docIds[i] = points[i].data;       // docId
+        const n = this._n;
+        const coords = new Float64Array(n * 2);
+        const docIds = new Array(n);
+        for (let i = 0; i < n; i++) {
+            coords[i * 2] = this._lng[i];
+            coords[i * 2 + 1] = this._lat[i];
+            docIds[i] = this._ids[i];
         }
-
         return { coords, docIds };
     }
 
     /**
-     * Recursively collect all points from the QuadTree.
-     * @param {QuadTree} node
-     * @param {Array} points
-     * @private
-     */
-    _collectAllPoints(node, points) {
-        for (const p of node.points) {
-            points.push(p);
-        }
-        if (node.divided) {
-            this._collectAllPoints(node.northeast, points);
-            this._collectAllPoints(node.northwest, points);
-            this._collectAllPoints(node.southeast, points);
-            this._collectAllPoints(node.southwest, points);
-        }
-    }
-
-    /**
-     * Restore a GeoIndex from persisted data.
+     * Restore from persisted data: two array copies and one Map build.
      * @param {Object} data - { coords: Float64Array, docIds: Array }
      * @returns {GeoIndex}
      */
     static fromSerialized(data) {
         const idx = new GeoIndex();
-        if (!data || !data.coords || !data.docIds) return idx;
-
-        const { coords, docIds } = data;
-        for (let i = 0; i < docIds.length; i++) {
-            idx.addPoint(
-                { lng: coords[i * 2], lat: coords[i * 2 + 1] },
-                docIds[i]
-            );
+        if (!data || !data.coords || !Array.isArray(data.docIds)) return idx;
+        const coords = data.coords instanceof Float64Array ? data.coords : Float64Array.from(data.coords);
+        const n = Math.min(data.docIds.length, coords.length >> 1);
+        idx._ensureCapacity(n);
+        for (let i = 0; i < n; i++) {
+            const id = data.docIds[i];
+            if (id === null || id === undefined || idx._pos.has(id)) continue;
+            const slot = idx._n;
+            idx._lng[slot] = coords[i * 2];
+            idx._lat[slot] = coords[i * 2 + 1];
+            idx._ids[slot] = id;
+            idx._pos.set(id, slot);
+            idx._n = slot + 1;
         }
+        idx._dirty = true;
         return idx;
     }
 
@@ -2687,12 +3151,9 @@ class GeoIndex {
      * @returns {{ healthy: boolean, issues: Array, requiresRebuild: boolean }}
      */
     verify() {
-        // Verify size consistency: count all points vs _size
-        const points = [];
-        this._collectAllPoints(this._tree, points);
         const issues = [];
-        if (points.length !== this._size) {
-            issues.push(`Size mismatch: _size=${this._size}, actual=${points.length}`);
+        if (this._pos.size !== this._n) {
+            issues.push(`Size mismatch: slots=${this._n}, ids=${this._pos.size}`);
         }
         return {
             healthy: issues.length === 0,
@@ -3224,13 +3685,16 @@ class IndexManager {
     _structureFromPayload(type, payload) {
         switch (type) {
             case 'btree':
+                if (payload.keys) return BTreeIndex.fromPersistable(payload, 4);
                 if (!Array.isArray(payload.entries)) return null;
                 return BTreeIndex.fromSortedEntries(payload.entries, 4);
             case 'hash':
                 if (!Array.isArray(payload.entries)) return null;
                 return HashIndex.fromSerialized(payload.entries);
             case 'text':
-                if (!payload.data || !payload.data.invertedIndex) return null;
+                // Only the typed-postings format of the current tokenizer is restored;
+                // anything else (0.14/early-0.15 blobs) is rebuilt in the background.
+                if (!payload.data || !payload.data.postings || payload.data.tokv !== TextIndex.TOKENIZER_VERSION) return null;
                 return TextIndex.fromSerialized(payload.data);
             case 'geo':
                 if (!payload.data || !payload.data.coords || !payload.data.docIds) return null;
@@ -3246,9 +3710,10 @@ class IndexManager {
             this._collection._db, this._collection._storeName, this._legacyKey(indexName)
         );
         if (!stored) return null;
-        const structure = this._structureFromRecord(indexName, stored);
-        if (structure) this._legacyToDelete.add(indexName);
-        return structure;
+        // Whether it converts or the index gets rebuilt, the legacy record is
+        // deleted once the new-format blob has been written.
+        this._legacyToDelete.add(indexName);
+        return this._structureFromRecord(indexName, stored);
     }
 
     // ---- Persistence ----
@@ -3280,7 +3745,7 @@ class IndexManager {
             switch (index.type) {
                 case 'btree':
                     if (!(indexData instanceof BTreeIndex)) return null;
-                    body = { entries: indexData.toSortedEntries() };
+                    body = indexData.toPersistable();
                     break;
                 case 'hash':
                     if (!(indexData instanceof HashIndex)) return null;
@@ -3445,8 +3910,9 @@ class IndexManager {
                 for (const key of IndexManager._expandKeys(newValue)) indexData.insert(key, docId);
                 break;
             case 'text':
-                if (oldValue || newValue) {
-                    indexData.updateDocument(docId, newValue || '');
+                if (oldValue !== undefined || newValue !== undefined) {
+                    indexData.updateDocument(docId, typeof newValue === 'string' ? newValue : undefined,
+                        typeof oldValue === 'string' ? oldValue : undefined);
                 }
                 break;
             case 'geo':
@@ -3798,10 +4264,10 @@ class IndexManager {
         if (!indexData) return 0;
         if (indexData instanceof BTreeIndex) return indexData.size * 120;
         if (indexData instanceof TextIndex) {
-            // Rough estimate: inverted index entries + docTokens forward map
-            let bytes = 0;
-            for (const [token, docIds] of indexData._invertedIndex) {
-                bytes += token.length * 2 + docIds.size * 64;
+            // tokens + 4 bytes per posting + the ordinal table
+            let bytes = indexData._docIds.length * 48;
+            for (const [token, p] of indexData._postings) {
+                bytes += token.length * 2 + 32 + p.len * 4;
             }
             return bytes;
         }
@@ -4743,6 +5209,198 @@ class QueryEngine {
 
         // Query-token cache for $search
         this._searchTokens = new Map();
+
+        // Compiled predicate per filter object (filters are reused across a scan)
+        this._compiled = new WeakMap();
+    }
+
+    /**
+     * Compile a filter into a predicate `doc => boolean`. All dispatch on
+     * operator names, path parsing, type inspection of the arguments, Set and
+     * RegExp construction happens here, once; the returned closures only do
+     * the comparison. Semantics are exactly those of evaluate().
+     * @param {object} query
+     * @returns {function(object): boolean}
+     */
+    compile(query) {
+        if (query === null || typeof query !== 'object') return _TRUE;
+        const parts = [];
+        for (const key in query) {
+            const cond = query[key];
+            if (key.charCodeAt(0) === 36) {
+                parts.push(this._compileLogical(key, cond));
+            } else {
+                const get = this._compileGetter(key);
+                const test = this._compileCondition(cond);
+                parts.push(doc => test(get(doc)));
+            }
+        }
+        return QueryEngine._all(parts);
+    }
+
+    static _all(parts) {
+        switch (parts.length) {
+            case 0: return _TRUE;
+            case 1: return parts[0];
+            case 2: { const [a, b] = parts; return doc => a(doc) && b(doc); }
+            case 3: { const [a, b, c] = parts; return doc => a(doc) && b(doc) && c(doc); }
+            default: return doc => { for (let i = 0; i < parts.length; i++) if (!parts[i](doc)) return false; return true; };
+        }
+    }
+
+    _compileLogical(op, cond) {
+        const subs = Array.isArray(cond) ? cond.map(c => this.compile(c)) : null;
+        switch (op) {
+            case '$and': return subs ? QueryEngine._all(subs) : _FALSE;
+            case '$or': return subs ? (doc => { for (let i = 0; i < subs.length; i++) if (subs[i](doc)) return true; return false; }) : _FALSE;
+            case '$nor': return subs ? (doc => { for (let i = 0; i < subs.length; i++) if (subs[i](doc)) return false; return true; }) : _FALSE;
+            case '$not': { const inner = this.compile(cond); return doc => !inner(doc); }
+            default: return _FALSE;
+        }
+    }
+
+    _compileGetter(path) {
+        const parts = this._getParsedPath(path);
+        if (parts === null) return doc => (doc == null ? undefined : doc[path]);
+        if (parts.length === 2) {
+            const [a, b] = parts;
+            return doc => { const x = doc == null ? undefined : doc[a]; return x == null ? undefined : x[b]; };
+        }
+        return doc => {
+            let current = doc;
+            for (let i = 0; i < parts.length; i++) {
+                if (current === null || current === undefined) return undefined;
+                current = current[parts[i]];
+            }
+            return current;
+        };
+    }
+
+    /** Predicate on a field value for a condition (operator object, RegExp, or literal). */
+    _compileCondition(cond) {
+        if (cond instanceof RegExp) {
+            const re = (cond.global || cond.sticky) ? new RegExp(cond.source, cond.flags.replace(/[gy]/g, '')) : cond;
+            return v => this._anyString(v, s => re.test(s));
+        }
+        if (_isPlainObject(cond)) {
+            const keys = Object.keys(cond);
+            if (keys.length > 0 && keys[0].charCodeAt(0) === 36) {
+                const tests = [];
+                for (let i = 0; i < keys.length; i++) {
+                    if (keys[i].charCodeAt(0) !== 36) continue;
+                    tests.push(this._compileOperator(keys[i], cond[keys[i]], cond));
+                }
+                return QueryEngine._all(tests);
+            }
+            return this._compileLiteral(cond);
+        }
+        return this._compileLiteral(cond);
+    }
+
+    /** Equality with a literal, specialised by the literal's type. */
+    _compileLiteral(literal) {
+        if (literal === null) {
+            return v => v === null || v === undefined || (Array.isArray(v) && v.some(x => x === null || x === undefined));
+        }
+        const t = typeof literal;
+        if (t === 'string' || t === 'boolean' || t === 'bigint' || (t === 'number' && literal === literal)) {
+            // Primitive: identity, or containment for array fields
+            return v => v === literal || (Array.isArray(v) && v.indexOf(literal) !== -1);
+        }
+        return v => this._equalsOrContains(v, literal);
+    }
+
+    _compileOperator(op, arg, cond) {
+        switch (op) {
+            case '$eq': return this._compileLiteral(arg);
+            case '$ne': { const eq = this._compileLiteral(arg); return v => !eq(v); }
+            case '$gt': return this._compileCompare(arg, (a, b) => a > b);
+            case '$gte': return this._compileCompare(arg, (a, b) => a >= b);
+            case '$lt': return this._compileCompare(arg, (a, b) => a < b);
+            case '$lte': return this._compileCompare(arg, (a, b) => a <= b);
+            case '$in': return this._compileIn(arg);
+            case '$nin': { const inList = this._compileIn(arg); return v => !inList(v); }
+            case '$exists': { const want = !!arg; return v => (v !== undefined) === want; }
+            case '$type': return v => this._typeMatch(v, arg);
+            case '$all': {
+                if (!Array.isArray(arg)) return _FALSE;
+                const members = arg.map(x => this._compileLiteral(x));
+                return v => Array.isArray(v) && members.every(m => v.some(x => m(x)));
+            }
+            case '$elemMatch': {
+                const test = (_isPlainObject(arg) && Object.keys(arg).some(k => k.charCodeAt(0) !== 36))
+                    ? this.compile(arg) : this._compileCondition(arg);
+                return v => Array.isArray(v) && v.some(test);
+            }
+            case '$size': return v => Array.isArray(v) && v.length === arg;
+            case '$mod': {
+                if (!Array.isArray(arg) || arg.length !== 2 || arg[0] === 0) return _FALSE;
+                const [d, r] = arg;
+                return v => typeof v === 'number' && v % d === r;
+            }
+            case '$regex': {
+                const re = arg instanceof RegExp
+                    ? ((arg.global || arg.sticky) ? new RegExp(arg.source, arg.flags.replace(/[gy]/g, '')) : arg)
+                    : this._compileRegex(arg, cond.$options);
+                return re ? (v => this._anyString(v, s => re.test(s))) : _FALSE;
+            }
+            case '$options': return _TRUE;
+            case '$not': { const inner = this._compileCondition(arg); return v => !inner(v); }
+            case '$text': {
+                if (typeof arg !== 'string') return _FALSE;
+                const needle = arg.toLowerCase();
+                return v => this._anyString(v, s => s.toLowerCase().includes(needle));
+            }
+            case '$search': {
+                if (typeof arg !== 'string') return _FALSE;
+                const queryTokens = TextIndex.tokenize(arg);
+                if (queryTokens.length === 0) return _FALSE;
+                return v => this._anyString(v, s => {
+                    const have = TextIndex.tokenize(s);
+                    for (let i = 0; i < queryTokens.length; i++) if (have.indexOf(queryTokens[i]) === -1) return false;
+                    return true;
+                });
+            }
+            case '$near': {
+                if (!arg || !_isGeoPoint(arg.coordinates)) return _FALSE;
+                const center = arg.coordinates;
+                const max = arg.maxDistance === undefined ? Infinity : arg.maxDistance;
+                return v => _isGeoPoint(v) && _haversineMeters(center, v) <= max;
+            }
+            case '$within': {
+                if (!arg) return _FALSE;
+                const { minLat, maxLat, minLng, maxLng } = arg;
+                return v => _isGeoPoint(v) && v.lat >= minLat && v.lat <= maxLat && v.lng >= minLng && v.lng <= maxLng;
+            }
+            default: return _FALSE;
+        }
+    }
+
+    /** Ordering operator specialised by the argument's kind (decided once). */
+    _compileCompare(arg, cmp) {
+        const kind = this._kind(arg);
+        if (kind === null) return _FALSE;
+        let one;
+        if (kind === 'number') one = v => (typeof v === 'number' || typeof v === 'bigint') && v === v && cmp(v, arg);
+        else if (kind === 'string') one = v => typeof v === 'string' && cmp(v, arg);
+        else if (kind === 'boolean') one = v => typeof v === 'boolean' && cmp(v, arg);
+        else { const t = arg.getTime(); one = v => v instanceof Date && cmp(v.getTime(), t); }
+        return v => Array.isArray(v) ? v.some(one) : one(v);
+    }
+
+    _compileIn(list) {
+        if (!Array.isArray(list)) return _FALSE;
+        const primitives = list.every(x => x === null || (typeof x !== 'object' && typeof x !== 'function'));
+        let one;
+        if (primitives) {
+            const set = new Set(list);
+            const hasNull = set.has(null);
+            one = x => set.has(x) || (x === undefined && hasNull);
+        } else {
+            const members = list.map(y => y instanceof RegExp ? (x => this._regexTest(x, y)) : this._compileLiteral(y));
+            one = x => { for (let i = 0; i < members.length; i++) if (members[i](x)) return true; return false; };
+        }
+        return v => one(v) || (Array.isArray(v) && v.some(one));
     }
 
     /**
@@ -4755,6 +5413,20 @@ class QueryEngine {
      * Comparison operators only compare values of the same type.
      */
     evaluate(doc, query) {
+        if (query === null || typeof query !== 'object') return true;
+        // The same filter object is evaluated against many documents: compile
+        // it once and reuse the predicate (mutating a filter between calls
+        // requires a new object, as it always did for the $in Set cache).
+        let pred = this._compiled.get(query);
+        if (pred === undefined) {
+            pred = this.compile(query);
+            this._compiled.set(query, pred);
+        }
+        return pred(doc);
+    }
+
+    /** Uncached, interpreted evaluation (reference semantics for compile()). */
+    evaluateSlow(doc, query) {
         if (query === null || typeof query !== 'object') return true;
         for (const key in query) {
             const cond = query[key];
@@ -6118,6 +6790,8 @@ class Collection {
         let lastKey = null;
         const batchSize = 200;
         const encryption = this.database.encryption;
+        const predicate = filter ? queryEngine.compile(filter) : null;
+        const serializer = this._serializer;
 
         while (true) {
             const batch = await this._indexedDB.getBatch(
@@ -6127,32 +6801,52 @@ class Collection {
             if (batch.length === 0) break;
             lastKey = batch[batch.length - 1]._id;
 
-            // Decrypt/decompress the batch concurrently instead of one awaited unpack per document
-            const outputs = await Promise.all(batch.map(async docData => {
-                // Skip legacy persisted index entries
-                if (typeof docData._id === 'string' && docData._id.startsWith(IndexManager.IDX_PREFIX)) {
-                    return null;
-                }
-                try {
-                    const doc = new Document(docData, {
-                        encrypted: docData._encrypted,
-                        compressed: docData._compressed
-                    }, this._serializer);
+            // Plain documents (no encryption, no compression) decode synchronously:
+            // no promise per document. Otherwise the batch is unpacked concurrently.
+            let needsAsync = false;
+            for (let i = 0; i < batch.length; i++) {
+                const d = batch[i];
+                if ((d._encrypted && encryption) || d._compressed) { needsAsync = true; break; }
+            }
 
-                    if (docData.packedData) {
-                        await doc.unpack(encryption);
+            let outputs;
+            if (!needsAsync) {
+                outputs = new Array(batch.length);
+                for (let i = 0; i < batch.length; i++) {
+                    const docData = batch[i];
+                    if (typeof docData._id === 'string' && docData._id.startsWith(IndexManager.IDX_PREFIX)) {
+                        outputs[i] = null; // legacy persisted index entry
+                        continue;
                     }
-                    return doc.objectOutput();
-                } catch (error) {
-                    console.error(`Failed to unpack document ${docData._id}:`, error);
-                    return null;
+                    try {
+                        const doc = new Document(docData, { encrypted: docData._encrypted, compressed: docData._compressed }, serializer);
+                        if (docData.packedData) doc.unpackSync();
+                        outputs[i] = doc.objectOutput();
+                    } catch (error) {
+                        console.error(`Failed to unpack document ${docData._id}:`, error);
+                        outputs[i] = null;
+                    }
                 }
-            }));
+            } else {
+                outputs = await Promise.all(batch.map(async docData => {
+                    if (typeof docData._id === 'string' && docData._id.startsWith(IndexManager.IDX_PREFIX)) {
+                        return null;
+                    }
+                    try {
+                        const doc = new Document(docData, { encrypted: docData._encrypted, compressed: docData._compressed }, serializer);
+                        if (docData.packedData) await doc.unpack(encryption);
+                        return doc.objectOutput();
+                    } catch (error) {
+                        console.error(`Failed to unpack document ${docData._id}:`, error);
+                        return null;
+                    }
+                }));
+            }
 
             for (let i = 0; i < outputs.length; i++) {
                 const output = outputs[i];
                 if (!output) continue;
-                if (!filter || queryEngine.evaluate(output, filter)) {
+                if (predicate === null || predicate(output)) {
                     results.push(output);
                     this._docCache.set(batch[i]._id, output);
 
@@ -7894,6 +8588,10 @@ class LacertaDB {
 // ========================
 
 export {
+    queryEngine,
+    _stableCacheKey,
+    _deepEqual,
+    _btreeCmp,
     LacertaDB,
     Database,
     Collection,
