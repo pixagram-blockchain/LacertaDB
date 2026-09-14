@@ -1,6 +1,6 @@
 {
   "name": "@pixagram/lacerta-db",
-  "version": "0.15.2",
+  "version": "0.16.0",
   "description": "LacertaDB is a JS Database for Web Browsers. Up to 10x faster than others. Simple, Fast, Secure.",
   "devDependencies": {
     "@babel/core": "^7.23.6",
@@ -15,7 +15,7 @@
     "webpack-cli": "~4.10.0"
   },
   "dependencies": {
-    "@pixagram/turbobase64": "~0.0.2",
+    "@pixagram/turbobase64": "~1.0.1",
     "@pixagram/turboserial": "^0.5.2"
   },
   "build": {},
