@@ -1,24 +1,18 @@
 {
   "name": "@pixagram/lacerta-db",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "description": "LacertaDB is a JS Database for Web Browsers. Up to 10x faster than others. Simple, Fast, Secure.",
+  "type": "module",
+  "main": "index.js",
+  "module": "index.js",
   "devDependencies": {
-    "@babel/core": "^7.23.6",
-    "@babel/plugin-transform-optional-chaining": "^7.28.6",
-    "@babel/preset-env": "^7.23.6",
-    "babel-loader": "~8.3.0",
-    "clean-jsdoc-theme": "^4.3.0",
-    "documentation": "^14.0.3",
-    "path": "~0.12.7",
-    "uglifyjs-3-webpack-plugin": "~1.2.4",
-    "webpack": "~4.37.0",
-    "webpack-cli": "~4.10.0"
+    "esbuild": "^0.28.2",
+    "fake-indexeddb": "^6.2.9"
   },
   "dependencies": {
     "@pixagram/turbobase64": "~1.0.1",
-    "@pixagram/turboserial": "^0.5.2"
+    "@pixagram/turboserial": "^0.6.0"
   },
-  "build": {},
   "author": "Affolter Matias",
   "keywords": [
     "indexeddb",
@@ -41,8 +35,9 @@
     "fast"
   ],
   "scripts": {
-    "build": "NODE_OPTIONS=--openssl-legacy-provider NODE_ENV=production webpack --node-env production",
-    "docs": "documentation build index.js -f md > documentation.md"
+    "test": "node test/run.mjs",
+    "build": "node scripts/build.mjs",
+    "prepublishOnly": "npm test && npm run build"
   },
   "license": "MIT",
   "repository": {
@@ -50,6 +45,6 @@
     "url": "https://github.com/pixagram-blockchain/LacertaDB"
   },
   "engines": {
-    "node": ">=0.8.0"
+    "node": ">=18"
   }
 }
