@@ -1,7 +1,7 @@
 /**
- * LacertaDB V0.17.0 - Production Library
+ * LacertaDB V0.18.0 - Production Library
  * @module LacertaDB
- * @version 0.17.0
+ * @version 0.18.0
  * @license MIT
  * @author Pixagram SA
  */
@@ -32,7 +32,7 @@ if (typeof window !== 'undefined' && !window.requestIdleCallback) {
 import TurboSerial from "@pixagram/turboserial";
 import TurboBase64 from "@pixagram/turbobase64";
 
-const VERSION = '0.17.0';
+const VERSION = '0.18.0';
 
 // Default TurboSerial configuration (overridable via LacertaDB constructor).
 //
@@ -2922,6 +2922,10 @@ class IndexManager {
         this._generation = undefined;    // when the blobs or the documents were read
         this._known = new Map();         // marks that were there when the documents were read
         this._tidy = false;              // whether marks have piled up
+        // Whether the collection was packed when this started. If it was not, its documents may have been
+        // moved since, and with them some of an older version that has had no time to tell, or this is 0.17
+        // with a store of its own. So the blobs say which it was, and are only used if it still is the same.
+        this._packed = false;
         this._incomplete = false;        // whether there are documents the indexes have not heard of
         this._persistTimer = null;
         this._persistCost = 0;           // ms the last one kept the thread busy
@@ -3343,10 +3347,11 @@ class IndexManager {
 
     /**
      * Load index definitions and start restoring their data in the background.
-     * @param {{ definitions: object|null, blobs: Array<object>, saved: object|null, marks: Array<object>, former: number }} stored
+     * @param {{ definitions: object|null, blobs: Array<object>, saved: object|null, marks: Array<object>, former: number, packed: boolean }} stored
      *        records read by Collection.init() in a single __meta transaction
      */
-    async loadIndexMetadata({ definitions, blobs, saved, marks, former }) {
+    async loadIndexMetadata({ definitions, blobs, saved, marks, former, packed }) {
+        this._packed = packed;
         this._generation = saved ? saved.generation : undefined;
         this._storedDefs = saved ? saved.defs : '';
         this._tidy = marks.length > 8;
@@ -3404,7 +3409,8 @@ class IndexManager {
         const blobByKey = new Map(blobs.map(record => [record._id, record]));
         for (const [name, index] of this._indexes) {
             const record = blobByKey.get(this._blobKey(name));
-            const usable = current && record && record._v === IndexManager.BLOB_VERSION && record._type === index.type;
+            const usable = current && record && record._v === IndexManager.BLOB_VERSION && record._type === index.type &&
+                !!record._packed === packed;
             if (usable) this._startRestore(name, index, record);
             else this._enqueueBuild(name);
         }
@@ -3572,7 +3578,7 @@ class IndexManager {
 
     /** Synchronous up to the creation of the transaction, which the caller relies on. */
     _persistIn(db) {
-        const legacy = Array.from(this._legacyRecords);
+        const legacy = db.objectStoreNames.contains(this._collName) ? Array.from(this._legacyRecords) : [];
         const tx = db.transaction(legacy.length > 0 ? ['__meta', this._collName] : '__meta', 'readwrite');
         const meta = tx.objectStore('__meta');
         const number = this._number;
@@ -3597,6 +3603,7 @@ class IndexManager {
                     _index: name,
                     _type: index.type,
                     _v: IndexManager.BLOB_VERSION,
+                    _packed: this._packed,
                     _persisted_at: Date.now(),
                     _size: data.size,
                     _blob: this._serializer.serialize(IndexManager._bodyOfStructure(index.type, data))
@@ -4263,6 +4270,427 @@ const _DELETE = Symbol('delete');
 /** For IndexManager.plan(): the document that is deleted cannot be read. */
 const _UNKNOWN = Symbol('unknown');
 
+/** The order of keys in IndexedDB. */
+const _compareIds = (a, b) => (typeof a === 'string' && typeof b === 'string'
+    ? (a < b ? -1 : a > b ? 1 : 0)
+    : indexedDB.cmp(a, b));
+
+/**
+ * Many documents in each record of an object store, for collections that are created with
+ * `packed: true`. A request to IndexedDB costs more than what is in it, so scans, and batches of
+ * neighbouring documents, get faster. What concerns a single document, or some that are far apart,
+ * gets slower: a page is read and written as a whole.
+ *
+ * A record is a *page*. It holds all documents from its key up to the key of the next page, in the
+ * order of their ids. The first one starts with the lowest key there is. A page that has grown too
+ * large is split; one that has become empty is deleted, and what it covered falls to the page before,
+ * or if that was the first one, to a new one as soon as there is a document for it. A scan that takes
+ * more than one transaction therefore goes on with the page that covers the last id it has.
+ *
+ * Towards the rest of LacertaDB, documents are the same records as in a store of their own (see
+ * Collection._record()), with a view of the page as `packedData`. Pages are:
+ *   _id        key
+ *   _modified  when the last of the documents was modified
+ *   ids, created, modified   of each document
+ *   ends       where the data of each document end in
+ *   bytes      the data of all, one after the other
+ *   extra      { number of a document: whatever else is in its record }, or missing
+ */
+class _Pages {
+    constructor() {
+        this.reset();
+    }
+
+    /** At first, after a transaction was aborted, or when the store was cleared. */
+    reset() {
+        // The keys of all pages, in order. Only a hint, as other tabs split and delete pages, too.
+        this._keys = null;
+        this._searches = 0; // how often pages were looked for without the keys
+    }
+
+    /** The object store for the pages of a collection. */
+    static storeName(collectionName) { return `${collectionName}\0packed`; }
+
+    /** The collection an object store belongs to. */
+    static collectionOf(storeName) { return String(storeName).endsWith('\0packed') ? storeName.slice(0, -7) : storeName; }
+
+    static get LOWEST() { return -Infinity; }
+    static get MAX_BYTES() { return 24576; }
+
+    /** The most pages to read at once. */
+    static get BATCH() { return 32; }
+
+    /** What a document takes up in a page, roughly. */
+    static _weigh({ packedData }) { return 64 + ((packedData && packedData.byteLength) || 0); }
+
+    // ---- One page ----
+
+    /** Where an id is among sorted ones; if it is not, -1 minus where it would be. */
+    static _search(ids, id) {
+        let low = 0;
+        let high = ids.length - 1;
+        while (low <= high) {
+            const middle = (low + high) >>> 1;
+            const order = _compareIds(ids[middle], id);
+            if (order === 0) return middle;
+            if (order < 0) low = middle + 1; else high = middle - 1;
+        }
+        return -1 - low;
+    }
+
+    /** The record of the document with a number. */
+    static _record(page, i) {
+        const record = {
+            _id: page.ids[i],
+            _created: page.created[i],
+            _modified: page.modified[i],
+            packedData: page.bytes.subarray(i > 0 ? page.ends[i - 1] : 0, page.ends[i])
+        };
+        const extra = page.extra && page.extra[i];
+        return extra ? Object.assign(record, extra) : record;
+    }
+
+    static _page(key, records) {
+        const count = records.length;
+        let size = 0;
+        for (const { packedData } of records) if (packedData instanceof Uint8Array) size += packedData.byteLength;
+        const page = {
+            _id: key, _modified: 0,
+            ids: new Array(count), created: new Float64Array(count), modified: new Float64Array(count),
+            ends: new Uint32Array(count), bytes: new Uint8Array(size)
+        };
+        let end = 0;
+        for (let i = 0; i < count; i++) {
+            const { _id, _created, _modified, packedData, ...extra } = records[i];
+            page.ids[i] = _id;
+            if (typeof _created === 'number') page.created[i] = _created; else extra._created = _created;
+            if (typeof _modified === 'number') page.modified[i] = _modified; else extra._modified = _modified;
+            if (_modified > page._modified) page._modified = _modified;
+            if (packedData instanceof Uint8Array) {
+                page.bytes.set(packedData, end);
+                end += packedData.byteLength;
+            } else {
+                extra.packedData = packedData; // unreadable, and stays so
+            }
+            page.ends[i] = end;
+            for (const _ in extra) {
+                page.extra = page.extra || {};
+                page.extra[i] = extra;
+                break;
+            }
+        }
+        return page;
+    }
+
+    /**
+     * Divide the documents of a page that has got too large.
+     * @param {Array<object>} records
+     * @param {number} added how many at the end are new, and come after all others
+     */
+    static _split(records, added) {
+        const weights = records.map(_Pages._weigh);
+        const total = weights.reduce((sum, weight) => sum + weight, 0);
+        if (total <= _Pages.MAX_BYTES) return [records];
+
+        // Documents that arrive in the order of their ids leave full pages behind. Anywhere else there
+        // will be more in between, so there has to be room.
+        let before = total;
+        for (let i = records.length - added; i < records.length; i++) before -= weights[i];
+        const most = before <= _Pages.MAX_BYTES ? _Pages.MAX_BYTES : total / Math.ceil(total / (_Pages.MAX_BYTES * 0.7));
+
+        const parts = [];
+        let from = 0;
+        let sum = 0;
+        for (let i = 0; i < records.length; i++) {
+            const isFull = sum + weights[i] > _Pages.MAX_BYTES || (most < _Pages.MAX_BYTES && sum + weights[i] / 2 > most);
+            if (isFull && i > from) {
+                parts.push(records.slice(from, i));
+                from = i;
+                sum = 0;
+            }
+            sum += weights[i];
+        }
+        parts.push(records.slice(from));
+        return parts;
+    }
+
+    // ---- Reads: `store` belongs to a transaction, callbacks are called in it ----
+
+    /**
+     * Find the pages that ids belong to.
+     * @param {IDBObjectStore} store
+     * @param {Array<{id: *}>} wanted sorted by id
+     * @param {function((object|null), object)} each gets a page and one of `wanted`. The page can be
+     *        without it; it is null if there is none for so low an id.
+     * @param {function()} done
+     */
+    _find(store, wanted, each, done) {
+        // The last page with a key up to that of the last one wanted is also the one for the others from there on
+        const search = left => {
+            if (left.length === 0) return done();
+            store.openCursor(IDBKeyRange.upperBound(left[left.length - 1].id), 'prev').onsuccess = event => {
+                const page = event.target.result ? event.target.result.value : null;
+                if (page !== null) this._learn(page._id);
+                while (left.length > 0 && (page === null || _compareIds(left[left.length - 1].id, page._id) >= 0)) each(page, left.pop());
+                search(left);
+            };
+        };
+
+        const begin = () => {
+            const left = []; // for a search
+            const groups = [];
+            let group = null;
+            for (const want of wanted) {
+                const at = _Pages._search(this._keys, want.id);
+                const n = at >= 0 ? at : -2 - at;
+                if (n < 0) left.push(want);
+                else if (group !== null && group.n === n) group.wanted.push(want);
+                else groups.push(group = { n, key: this._keys[n], wanted: [want] });
+            }
+            if (groups.length === 0) return search(left);
+
+            let open = groups.length;
+            const settle = ({ key, wanted: here }, page, next) => { // next: key of the page after, if there is one
+                if (page === undefined) this._forget(key);
+                if (next !== undefined) this._learn(next);
+                for (const want of here) {
+                    if (page !== undefined && (next === undefined || _compareIds(want.id, next) < 0)) each(page, want); else left.push(want);
+                }
+                if (--open === 0) search(left.sort((a, b) => _compareIds(a.id, b.id)));
+            };
+            for (const group of groups) {
+                const { n, key, wanted: here } = group;
+                if (n === this._keys.length - 1) {
+                    // New documents mostly go to the end, and that may be somewhere else by now
+                    store.getAll(IDBKeyRange.lowerBound(key), 2).onsuccess = event => {
+                        const [page, next] = event.target.result;
+                        if (page && _compareIds(page._id, key) === 0) settle(group, page, next && next._id); else settle(group);
+                    };
+                    continue;
+                }
+                store.get(key).onsuccess = event => {
+                    const page = event.target.result;
+                    const inside = !page || _compareIds(here[here.length - 1].id, page.ids[page.ids.length - 1]) <= 0;
+                    if (inside) return settle(group, page);
+                    store.getKey(IDBKeyRange.lowerBound(key, true)).onsuccess = event => settle(group, page, event.target.result);
+                };
+            }
+        };
+
+        if (this._keys !== null) begin();
+        // Chrome goes through the whole store to get the keys, which does not pay off for a few documents
+        else if (wanted.length <= 24 && this._searches++ < 32) search(wanted.slice());
+        else store.getAllKeys().onsuccess = event => { this._keys = event.target.result; begin(); };
+    }
+
+    _learn(key) {
+        if (this._keys === null) return;
+        const at = _Pages._search(this._keys, key);
+        if (at < 0) this._keys.splice(-1 - at, 0, key);
+    }
+
+    _forget(key) {
+        if (this._keys === null) return;
+        const at = _Pages._search(this._keys, key);
+        if (at >= 0) this._keys.splice(at, 1);
+    }
+
+    /** Resolves with the records of some ids, in their order; undefined where there is none. */
+    getMany(store, ids, resolve) {
+        for (const id of ids) if (typeof id !== 'string') indexedDB.cmp(id, id); // throws if it is none
+        const records = new Array(ids.length).fill(undefined);
+        const wanted = ids.map((id, i) => ({ id, i })).sort((a, b) => _compareIds(a.id, b.id));
+        this._find(store, wanted, (page, { id, i }) => {
+            const at = page === null ? -1 : _Pages._search(page.ids, id);
+            if (at >= 0) records[i] = _Pages._record(page, at);
+        }, () => resolve(records));
+    }
+
+    /**
+     * Resolves with the next records in the order of their ids, see DocumentStore._next().
+     * @param {{id: *, key: *, density: number}|{id: *}|null} from
+     */
+    next(store, from, count, resolve) {
+        const density = (from && from.density) || 128;
+        let size = Math.max(1, Math.min(_Pages.BATCH, Math.round(Math.min(count, DocumentStore.PAGE) / density)));
+        if (from !== null) size++; // the first one has been read, unless it is another by now
+        const read = (range, key) => {
+            store.getAll(range, size).onsuccess = event => {
+                const pages = event.target.result;
+                if (key !== undefined) { // the page may be gone, or may have been split since
+                    const covers = pages.length > 0 && _compareIds(pages[0]._id, key) === 0 && (pages.length === 1 || _compareIds(pages[1]._id, from.id) > 0);
+                    if (!covers) return search();
+                }
+                const records = [];
+                let total = 0;
+                for (const page of pages) {
+                    total += page.ids.length;
+                    let i = 0;
+                    if (from !== null) while (i < page.ids.length && _compareIds(page.ids[i], from.id) <= 0) i++;
+                    for (; i < page.ids.length; i++) records.push(_Pages._record(page, i));
+                }
+                if (pages.length < size) return resolve({ records, next: null });
+                const { _id, ids } = pages[size - 1];
+                resolve({ records, next: { id: ids[ids.length - 1], key: _id, density: total / size } });
+            };
+        };
+        // The answer waits while pages() has its caller decode what came before, which makes that one after the other
+        const search = () => {
+            store.openKeyCursor(IDBKeyRange.upperBound(from.id), 'prev').onsuccess = event => {
+                const cursor = event.target.result;
+                read(cursor ? IDBKeyRange.lowerBound(cursor.key) : undefined);
+            };
+        };
+        if (from === null) read(undefined);
+        else if (from.key !== undefined) read(IDBKeyRange.lowerBound(from.key), from.key);
+        else search(); // until now it was one record for each document
+    }
+
+    /** Resolves with the ids of what has been written since a time, or null if that is too much. */
+    idsSince(store, time, count, resolve) {
+        store.index('modified').getAll(IDBKeyRange.lowerBound(time), _Pages.BATCH).onsuccess = event => {
+            const pages = event.target.result;
+            const ids = pages.flatMap(page => page.ids.filter((_, i) => page.modified[i] >= time));
+            resolve(pages.length === _Pages.BATCH || ids.length > count ? null : ids);
+        };
+    }
+
+    /** Resolves with { id, modified, size, permanent } of every document. */
+    survey(store, resolve) {
+        const all = [];
+        const next = range => {
+            store.getAll(range, _Pages.BATCH).onsuccess = event => {
+                const pages = event.target.result;
+                for (const page of pages) {
+                    page.ids.forEach((id, i) => all.push({
+                        id, modified: page.modified[i], size: page.ends[i] - (i > 0 ? page.ends[i - 1] : 0),
+                        permanent: !!(page.extra && page.extra[i] && page.extra[i]._permanent)
+                    }));
+                }
+                if (pages.length === _Pages.BATCH) next(IDBKeyRange.lowerBound(pages[pages.length - 1]._id, true)); else resolve(all);
+            };
+        };
+        next(undefined);
+    }
+
+    // ---- Writes ----
+
+    /**
+     * Carry out operations in their order.
+     * @param {IDBObjectStore} store of a transaction that nobody else uses
+     * @param {Array<{id: *, step: function(object|undefined): (object|symbol|null)}>} ops `step` gets
+     *        the record that is there and returns the new one, _DELETE, or null to leave it alone
+     * @param {function()} done when all requests have been made
+     */
+    write(store, ops, done) {
+        const slots = []; // one for each id, in their order
+        for (const op of ops.map(op => ({ id: op.id, op })).sort((a, b) => _compareIds(a.id, b.id))) {
+            let slot = slots[slots.length - 1];
+            if (slot === undefined || _compareIds(slot.id, op.id) !== 0) {
+                slots.push(slot = { id: op.id, record: undefined, changed: false });
+            }
+            op.op.slot = slot;
+        }
+        this._find(store, slots, (page, slot) => {
+            slot.page = page;
+            const at = page === null ? -1 : _Pages._search(page.ids, slot.id);
+            if (at >= 0) slot.record = _Pages._record(page, at);
+        }, () => {
+            for (const { slot, step } of ops) {
+                const next = step(slot.record);
+                if (next === null) continue;
+                slot.changed = true;
+                slot.record = next === _DELETE ? undefined : next;
+            }
+            // The same page can have been read twice
+            const isSame = (a, b) => a === b || (a !== null && b !== null && _compareIds(a._id, b._id) === 0);
+            for (let i = 0; i < slots.length;) {
+                const { page } = slots[i];
+                const changed = [];
+                for (; i < slots.length && isSame(slots[i].page, page); i++) if (slots[i].changed) changed.push(slots[i]);
+                if (changed.length > 0) this._rewrite(store, page, changed);
+            }
+            done();
+        });
+    }
+
+    /** Carry over what has changed, in the order of the ids, into a page or, if that is null, a new one. */
+    _rewrite(store, page, slots) {
+        const key = page === null ? _Pages.LOWEST : page._id;
+        const count = page === null ? 0 : page.ids.length;
+        const records = [];
+        let added = 0;
+        let n = 0;
+        for (let i = 0; i < count; i++) {
+            let order = 1;
+            while (n < slots.length && (order = _compareIds(slots[n].id, page.ids[i])) < 0) {
+                if (slots[n].record !== undefined) records.push(slots[n].record);
+                n++;
+            }
+            if (n === slots.length || order !== 0) records.push(_Pages._record(page, i));
+            else if (slots[n].record !== undefined) records.push(slots[n].record);
+            if (n < slots.length && order === 0) n++;
+        }
+        for (; n < slots.length; n++) {
+            if (slots[n].record === undefined) continue;
+            records.push(slots[n].record);
+            added++;
+        }
+
+        if (records.length === 0) {
+            if (page === null) return;
+            store.delete(key);
+            this._forget(key);
+            return;
+        }
+        _Pages._split(records, added).forEach((part, i) => {
+            const own = i === 0 ? key : part[0]._id;
+            store.put(_Pages._page(own, part));
+            this._learn(own);
+        });
+    }
+
+    /** Move all documents from a store with a record for each. Both are of the same transaction. */
+    static move(source, target, done) {
+        let key = _Pages.LOWEST;
+        let part = [];
+        let weight = 0;
+        const flush = () => {
+            if (part.length > 0) target.put(_Pages._page(key, part));
+            part = [];
+            weight = 0;
+        };
+        const next = range => {
+            source.getAll(range, DocumentStore.PAGE).onsuccess = event => {
+                const records = event.target.result;
+                for (const record of records) {
+                    if (_isLegacyIndexRecord(record._id)) continue;
+                    if (part.length > 0 && weight + _Pages._weigh(record) > _Pages.MAX_BYTES) {
+                        flush();
+                        key = record._id;
+                    }
+                    part.push(_Pages._tidy(record));
+                    weight += _Pages._weigh(record);
+                }
+                if (records.length === DocumentStore.PAGE) return next(IDBKeyRange.lowerBound(records[records.length - 1]._id, true));
+                flush();
+                done();
+            };
+        };
+        next(undefined);
+    }
+
+    /** Without the flags that are not set, which versions before 0.17 stored as well. */
+    static _tidy(record) {
+        const tidy = {};
+        for (const name in record) {
+            const value = record[name];
+            if (value !== false && !(name === '_attachments' && (!value || value.length === 0))) tidy[name] = value;
+        }
+        return tidy;
+    }
+}
+
 /**
  * The object store of one collection.
  *
@@ -4278,49 +4706,117 @@ class DocumentStore {
         this._gets = null;        // single reads of this tick
         this._queue = [];         // writes that wait for a transaction
         this._draining = false;
-        this._packed = `${name}\0packed`; // the store in which a later version keeps the documents
-        this._unpacked = false;   // whether that is there, but empty
+        this._pages = new _Pages();
         this.indexManager = null; // set by the collection
     }
 
     static get PAGE() { return 1000; }
 
+    /**
+     * The name of the object store, and what reads and writes pages if that is what is in there. It
+     * depends on the connection: another tab can move the documents into pages, but only in an
+     * upgrade, for which all others have to give up theirs.
+     */
+    _layout(db) {
+        const name = _Pages.storeName(this._name);
+        return db.objectStoreNames.contains(name) ? { name, pages: this._pages } : { name: this._name, pages: null };
+    }
+
+    isPacked(db) {
+        return this._layout(db).pages !== null;
+    }
+
     async _connected(task) {
         try {
-            return await this._database._withConnection(db => {
-                if (!this._unpacked && db.objectStoreNames.contains(this._packed)) {
-                    throw new LacertaDBError(
-                        `Collection '${this._name}' is stored in a format that takes a newer version of LacertaDB`, 'UNSUPPORTED_STORAGE'
-                    );
-                }
-                return task(db);
-            });
+            return await this._database._withConnection(task);
         } catch (e) {
             throw _asTransactionError(e);
         }
     }
 
-    /** Refuse to work next to documents that this version cannot read. They can be dropped. */
-    async checkFormat() {
-        this._unpacked = false;
-        const count = await this._database._withConnection(db => new Promise((resolve, reject) => {
-            if (!db.objectStoreNames.contains(this._packed)) return resolve(null);
-            const request = db.transaction(this._packed).objectStore(this._packed).count();
-            request.onsuccess = () => resolve(request.result);
-            request.onerror = () => reject(request.error);
-        }));
-        this._unpacked = count === 0;
-        await this._connected(() => {});
+    /**
+     * Store records from elsewhere, unless `keep(record, current)` prefers what is there. The indexes
+     * do not get to know.
+     */
+    bring(records, keep) {
+        return this._connected(db => {
+            const { name, pages } = this._layout(db);
+            const tx = db.transaction(name, 'readwrite');
+            this._bring(tx.objectStore(name), pages, records, keep);
+            return _committed(tx);
+        });
+    }
+
+    _bring(store, pages, records, keep) {
+        const choose = (record, current) => (current !== undefined && keep(record, current) ? null : _Pages._tidy(record));
+        records = records.filter(record => !_isLegacyIndexRecord(record._id));
+        if (pages !== null) {
+            pages.write(store, records.map(record => ({ id: record._id, step: current => choose(record, current) })), () => {});
+            return;
+        }
+        for (const record of records) {
+            store.get(record._id).onsuccess = event => {
+                const next = choose(record, event.target.result);
+                if (next !== null) store.put(next);
+            };
+        }
+    }
+
+    /**
+     * Versions before 0.17 know nothing of pages. Take over what one of them has written since the
+     * documents were moved into them.
+     * @returns {Promise<boolean>} whether there was anything
+     */
+    async adopt() {
+        let found = false;
+        await this._connected(db => {
+            const { name, pages } = this._layout(db);
+            if (pages === null || !db.objectStoreNames.contains(this._name)) return undefined;
+            const tx = db.transaction([this._name, name, '__meta'], 'readwrite');
+            const source = tx.objectStore(this._name);
+            source.getAll().onsuccess = event => {
+                const records = event.target.result;
+                found = records.length > 0;
+                if (!found) return;
+                source.clear();
+                this._outdateMeta(tx.objectStore('__meta'));
+                this._bring(tx.objectStore(name), pages, records, (record, current) => current._modified > record._modified);
+            };
+            return _committed(tx);
+        });
+        this._pages.reset();
+        return found;
+    }
+
+    /** What is saved of the indexes and the counts does not hold any more. */
+    _outdateMeta(meta) {
+        const { name: dbName, _serializer: serializer, _base64: base64 } = this._database;
+        meta.delete(IndexManager.savedKey(dbName, this._name));
+        meta.delete(IDBKeyRange.bound(...IndexManager.blobRange(dbName, this._name)));
+        // A length of 0 makes Collection._init() count, also if this tab does not live to save the result
+        const key = `collmeta_${dbName}_${this._name}`;
+        meta.get(key).onsuccess = event => {
+            try {
+                const bytes = _metaBytes(event.target.result, base64);
+                if (bytes) meta.put({ _id: key, bytes: serializer.serialize({ ...serializer.deserialize(bytes), length: 0 }) });
+            } catch (_) {
+                meta.delete(key); // unreadable
+            }
+        };
     }
 
     // ---- Reads ----
 
-    /** Run `start(store, resolve, reject)` in a read transaction. Resolves as soon as it has its result. */
+    /**
+     * Run `start(store, resolve, pages)` in a read transaction. Resolves as soon as it has its result.
+     * `pages` is null if there is a record for each document.
+     */
     _read(start) {
         return this._connected(db => new Promise((resolve, reject) => {
-            const tx = db.transaction(this._name, 'readonly');
+            const { name, pages } = this._layout(db);
+            const tx = db.transaction(name, 'readonly');
             tx.onabort = () => reject(tx.error || new DOMException('Transaction aborted', 'AbortError'));
-            start(tx.objectStore(this._name), resolve, reject);
+            start(tx.objectStore(name), resolve, pages);
         }));
     }
 
@@ -4346,7 +4842,8 @@ class DocumentStore {
     /** @returns {Promise<Array<object|undefined>>} the records, in the order of the keys */
     getMany(keys) {
         if (keys.length === 0) return Promise.resolve([]);
-        return this._read((store, resolve) => {
+        return this._read((store, resolve, pages) => {
+            if (pages !== null) return pages.getMany(store, keys, resolve);
             const records = [];
             const next = event => { // requests of a transaction are answered in order
                 if (records.push(event.target.result) === keys.length) resolve(records);
@@ -4355,20 +4852,72 @@ class DocumentStore {
         });
     }
 
-    /** Ids of what has been written since a time, at most `count` of them. */
+    /**
+     * Ids of what has been written since a time.
+     * @returns {Promise<Array|null>} null if they are more than `count`
+     */
     idsSince(time, count) {
-        return this._read((store, resolve) => {
-            store.index('modified').getAllKeys(IDBKeyRange.lowerBound(time), count).onsuccess = event => resolve(event.target.result);
+        return this._read((store, resolve, pages) => {
+            if (pages !== null) return pages.idsSince(store, time, count, resolve);
+            store.index('modified').getAllKeys(IDBKeyRange.lowerBound(time), count + 1).onsuccess = event => {
+                resolve(event.target.result.length > count ? null : event.target.result);
+            };
         });
     }
 
-    /** Up to `count` records in key order, after the key `after` (null: from the start). */
-    page(after, count) {
-        return this._read((store, resolve) => {
-            const range = after === null ? undefined : IDBKeyRange.lowerBound(after, true);
-            const request = store.getAll(range, count === Infinity ? undefined : count);
-            request.onsuccess = () => resolve(request.result);
+    /** @returns {Promise<{length: number, sizeKB: number}|null>} what is in the pages, if there are any */
+    measure() {
+        return this._read((store, resolve, pages) => {
+            if (pages === null) return resolve(null);
+            pages.survey(store, all => resolve({
+                length: all.length, sizeKB: all.reduce((sum, { size }) => sum + size, 0) / 1024
+            }));
         });
+    }
+
+    /**
+     * Ids of the non-permanent documents that were not modified for the longest time.
+     * @param {number} bytes how much they should take up together
+     * @returns {Promise<Array>} 500 at most, unless they are in pages
+     */
+    oldest(bytes) {
+        return this._read((store, resolve, pages) => {
+            const ids = [];
+            const enough = (id, size) => {
+                ids.push(id);
+                bytes -= size;
+                return bytes <= 0 || (pages === null && ids.length >= 500); // all pages have been read by then
+            };
+            if (pages !== null) {
+                return pages.survey(store, all => {
+                    for (const { id, size } of all.filter(doc => !doc.permanent).sort((a, b) => a.modified - b.modified)) {
+                        if (enough(id, size)) break;
+                    }
+                    resolve(ids);
+                });
+            }
+            store.index('modified').openCursor().onsuccess = event => {
+                const cursor = event.target.result;
+                if (!cursor) return resolve(ids);
+                const { _id, _permanent, packedData } = cursor.value;
+                if (!_permanent && !_isLegacyIndexRecord(_id) && enough(_id, packedData ? packedData.byteLength : 0)) return resolve(ids);
+                cursor.continue();
+            };
+        });
+    }
+
+    /**
+     * About `count` records in the order of their ids.
+     * @param {object|null} from null: from the start; or `next` of an earlier result
+     * @param {function({records: Array<object>, next: object|null})} resolve next: null at the end
+     */
+    static _next(store, pages, from, count, resolve) {
+        if (pages !== null) return pages.next(store, from, count, resolve);
+        const range = from === null ? undefined : IDBKeyRange.lowerBound(from.id, true);
+        store.getAll(range, count).onsuccess = event => {
+            const records = event.target.result;
+            resolve({ records, next: records.length < count ? null : { id: records[count - 1]._id } });
+        };
     }
 
     /**
@@ -4376,22 +4925,21 @@ class DocumentStore {
      * on one, except for the first few if `first` announces that not all may be needed.
      */
     async *pages(first = DocumentStore.PAGE) {
+        const read = (from, count) => this._read((store, resolve, pages) => DocumentStore._next(store, pages, from, count, resolve));
         let count = Math.min(first, DocumentStore.PAGE);
-        let page = this.page(null, count);
+        let page = read(null, count);
         for (;;) {
-            const records = await page;
-            const last = records.length < count;
-            const after = last ? null : records[records.length - 1]._id;
-            const ahead = !last && count === DocumentStore.PAGE;
+            const { records, next } = await page;
+            const ahead = next !== null && count === DocumentStore.PAGE;
             if (ahead) {
-                page = this.page(after, count);
+                page = read(next, count);
                 page.catch(() => {}); // reported above, unless the caller has had enough
             }
             if (records.length > 0) yield records;
-            if (last) return;
+            if (next === null) return;
             if (!ahead) {
                 count = Math.min(count * 4, DocumentStore.PAGE);
-                page = this.page(after, count);
+                page = read(next, count);
             }
         }
     }
@@ -4402,27 +4950,24 @@ class DocumentStore {
      * they may be others by then: null means that those so far are void.
      */
     async *snapshot(count = Infinity) {
-        const pages = [];
+        const ready = [];
         let n = 0, again = false, failed = null, complete = false;
         let news, more = new Promise(resolve => { news = resolve; });
         const tell = () => { news(); more = new Promise(resolve => { news = resolve; }); };
 
-        this._read((store, resolve) => {
-            pages.length = 0; // of an attempt that failed
+        this._read((store, resolve, pages) => {
+            ready.length = 0; // of an attempt that failed
             if (n > 0) again = true;
             n = 0;
             let left = count;
-            const next = after => {
-                const size = Math.min(left, DocumentStore.PAGE);
-                store.getAll(after === undefined ? undefined : IDBKeyRange.lowerBound(after, true), size).onsuccess = event => {
-                    const records = event.target.result;
-                    left -= records.length;
-                    if (records.length === size && left > 0) next(records[size - 1]._id); else resolve();
-                    pages.push(records);
-                    tell();
-                };
-            };
-            next();
+            const read = from => DocumentStore._next(store, pages, from, Math.min(left, DocumentStore.PAGE), ({ records, next }) => {
+                if (records.length > left) records.length = left;
+                left -= records.length;
+                if (next !== null && left > 0) read(next); else resolve();
+                ready.push(records);
+                tell();
+            });
+            read(null);
         }).then(() => { complete = true; tell(); }, e => { failed = e; tell(); });
 
         for (;;) {
@@ -4430,9 +4975,9 @@ class DocumentStore {
             if (again) {
                 again = false;
                 yield null;
-            } else if (n < pages.length) {
-                const records = pages[n];
-                pages[n++] = null;
+            } else if (n < ready.length) {
+                const records = ready[n];
+                ready[n++] = null;
                 yield records;
             } else if (complete) {
                 return;
@@ -4523,9 +5068,82 @@ class DocumentStore {
 
     _transact(db, units) {
         const { indexManager } = this;
-        const tx = db.transaction([this._name, '__meta'], 'readwrite');
-        const store = tx.objectStore(this._name);
+        const { name, pages } = this._layout(db);
+        const names = ['__meta', name];
+        // What an older version has written since goes as well, see adopt()
+        if (units[0].ops[0].kind === 'clear' && name !== this._name && db.objectStoreNames.contains(this._name)) names.push(this._name);
+        const tx = db.transaction(names, 'readwrite');
+        const store = tx.objectStore(name);
         const mark = indexManager.marker(tx);
+
+        if (pages !== null) this._writePages(tx, store, mark, units);
+        else this._writeRecords(tx, store, mark, units);
+
+        return _committed(tx).then(() => {
+            for (const { done } of units) {
+                try {
+                    if (done) done();
+                } catch (e) {
+                    console.error('[LacertaDB] A committed write could not be applied in memory:', e);
+                }
+            }
+        }, e => {
+            indexManager.markLost();
+            this._pages.reset();
+            throw e;
+        });
+    }
+
+    _writePages(tx, store, mark, units) {
+        const { indexManager } = this;
+        const ops = [];
+        // Whatever cannot be stored has to fail here, and not with the page
+        const check = ({ _attachments: files }) => {
+            if (files && files.length > 0 && typeof structuredClone === 'function') structuredClone(files);
+        };
+        const steps = {
+            edit: (op, record) => {
+                const next = op.edit(record);
+                if (next === null) return null;
+                if (next !== _DELETE) check(next);
+                mark(op.plan);
+                return next;
+            },
+            put: (op, record, adds = false) => {
+                op.outdated = !indexManager.covers(op.plan);
+                if (op.outdated) return null;
+                if (adds && record !== undefined) throw new DOMException('Key already exists in the object store.', 'ConstraintError');
+                check(op.record);
+                mark(op.plan);
+                return op.record;
+            },
+            add: (op, record) => steps.put(op, record, true)
+        };
+        for (const op of units.flatMap(unit => unit.ops)) {
+            op.error = null;
+            if (op.kind === 'clear') { // which is on its own
+                mark(null);
+                for (const name of tx.objectStoreNames) if (name !== '__meta') tx.objectStore(name).clear();
+                this._pages.reset();
+                continue;
+            }
+            const id = op.kind === 'edit' ? op.key : op.record._id;
+            const step = record => {
+                try {
+                    return steps[op.kind](op, record);
+                } catch (e) {
+                    op.error = e;
+                    return null;
+                }
+            };
+            if (_isKey(id)) ops.push({ id, step }); else op.error = new DOMException('The id is not a valid key.', 'DataError');
+        }
+        const commit = () => { if (tx.commit) tx.commit(); };
+        if (ops.length > 0) this._pages.write(store, ops, commit); else commit();
+    }
+
+    _writeRecords(tx, store, mark, units) {
+        const { indexManager } = this;
 
         // Committing explicitly saves a round trip. Not with an add in it, which may still fail.
         let open = 1;
@@ -4574,19 +5192,6 @@ class DocumentStore {
             }
         }
         settle();
-
-        return _committed(tx).then(() => {
-            for (const { done } of units) {
-                try {
-                    if (done) done();
-                } catch (e) {
-                    console.error('[LacertaDB] A committed write could not be applied in memory:', e);
-                }
-            }
-        }, e => {
-            indexManager.markLost();
-            throw e;
-        });
     }
 }
 
@@ -4983,8 +5588,12 @@ class CollectionMetadata extends _PersistedMeta {
     }
 
     reset() {
-        this.sizeKB = 0;
-        this.length = 0;
+        this.correct(0, 0);
+    }
+
+    correct(length, sizeKB) {
+        this.sizeKB = sizeKB;
+        this.length = length;
         this.modifiedAt = Date.now();
         this._scheduleSave();
     }
@@ -6342,6 +6951,11 @@ class Collection {
         return this._initialized;
     }
 
+    /** Whether many documents share a record in IndexedDB, or will do so once the collection is open. */
+    get packed() {
+        return this.database._isPacked(this.name);
+    }
+
     /**
      * Initialize once. Concurrent callers share the same in-flight promise, so
      * five components asking for the collection at mount time cost one init.
@@ -6370,27 +6984,45 @@ class Collection {
 
         // Use the parent Database's consolidated IDB connection
         await this.database._ensureStore(this._storeName);
-        await this._store.checkFormat();
+        const adopted = await this._store.adopt().catch(e => {
+            if (e.code === 'DATABASE_CLOSED') throw e;
+            // There may be no space for it. The next start tries again, and until then the others can be used
+            console.warn(`[LacertaDB] Taking over what an older version has added to '${this.name}' failed:`, e);
+            return true;
+        });
 
         // One __meta transaction: collection metadata + index definitions + every
         // persisted index blob of this collection.
         const dbName = this.database.name;
-        const [collRecord, definitions, blobs, saved, marks, former] = await this.database._withConnection(db => Database._metaRead(db, [
-            { key: `collmeta_${dbName}_${this.name}` },
-            { key: `idxmeta_${dbName}_${this.name}` },
-            { range: IndexManager.blobRange(dbName, this.name) },
-            { key: IndexManager.savedKey(dbName, this.name) },
-            { range: IndexManager.markRange(dbName, this.name) },
-            { count: IndexManager.formerBlobRange(dbName, this.name) }
-        ]));
+        let packed = false;
+        const [collRecord, definitions, blobs, saved, marks, former] = await this.database._withConnection(db => {
+            packed = this._store.isPacked(db);
+            return Database._metaRead(db, [
+                { key: `collmeta_${dbName}_${this.name}` },
+                { key: `idxmeta_${dbName}_${this.name}` },
+                { range: IndexManager.blobRange(dbName, this.name) },
+                { key: IndexManager.savedKey(dbName, this.name) },
+                { range: IndexManager.markRange(dbName, this.name) },
+                { count: IndexManager.formerBlobRange(dbName, this.name) }
+            ]);
+        });
 
         this._metadata = CollectionMetadata.fromRecord(
             this.name, collRecord, this._serializer, this._base64, dbName, this.database._connect
         );
+        if (adopted || (this.packed && this._metadata.length === 0)) {
+            // Versions before 0.17 also set the counts to 0 when they clear or drop the collection, whose
+            // documents they do not see
+            const found = await this._store.measure();
+            if (found !== null && found.length > 0) {
+                this._metadata.correct(found.length, found.sizeKB);
+                this.database.metadata.setCollection(this._metadata);
+            }
+        }
 
         // Index definitions load now; their data restores (or rebuilds) in the
         // background. Queries scan until an index is ready.
-        await this._indexManager.loadIndexMetadata({ definitions, blobs, saved, marks, former });
+        await this._indexManager.loadIndexMetadata({ definitions, blobs, saved, marks, former, packed });
 
         // Apply any indexes that were registered before init(), or since it began
         while (this._pendingIndexes.length > 0) {
@@ -7421,7 +8053,7 @@ class Collection {
                 // indexes last knew of everything, are still less than the collection.
                 ({ ids, ordered, byId, settled } = await this._candidates(conditions, near, null));
                 const news = ids === null ? [] : await this._store.idsSince(this._indexManager.heardAt - 5000, 2000);
-                if (news.length === 2000) {
+                if (news === null) {
                     ids = null;
                 } else if (news.length > 0) {
                     for (const id of news) this._docCache.delete(id);
@@ -7452,9 +8084,12 @@ class Collection {
         const collector = new _Collector(order, want);
         const first = order === null && want < DocumentStore.PAGE ? (matches === _TRUE ? want : Math.max(100, want * 2)) : undefined;
         for await (const records of this._store.pages(first)) {
-            let docs = this._decodeAll(records);
-            if (docs instanceof Promise) docs = await docs;
-            for (const doc of docs) if (doc !== null && matches(doc) && collector.add(doc)) return finish(collector.docs(), false);
+            // Pages of a packed collection can hold far more than is needed
+            for (let i = 0, step = first || records.length; i < records.length; i += step, step *= 2) {
+                let docs = this._decodeAll(records.slice(i, i + step));
+                if (docs instanceof Promise) docs = await docs;
+                for (const doc of docs) if (doc !== null && matches(doc) && collector.add(doc)) return finish(collector.docs(), false);
+            }
         }
         return finish(collector.docs(), false);
     }
@@ -7657,36 +8292,13 @@ class Collection {
             for (;;) {
                 const excess = this._metadata.sizeKB - this._settings.bufferLimitKB * 0.8;
                 if (!(excess > 0)) break;
-                const oldest = await this._oldestNonPermanent(excess);
+                const oldest = await this._store.oldest(excess * 1024);
                 if (oldest.length === 0) break;
                 const outcome = await this._batchDelete(oldest);
                 if (!outcome.some(r => r.success)) break; // nothing deletable — stop rather than loop
             }
         })().finally(() => { this._freeing = null; });
         return this._freeing;
-    }
-
-    /**
-     * Ids of the non-permanent documents that were not modified for the longest time.
-     * @param {number} sizeKB how much they should take up together
-     * @returns {Promise<Array<string>>} 500 at most
-     */
-    _oldestNonPermanent(sizeKB) {
-        return this._store._read((store, resolve) => {
-            const ids = [];
-            let left = sizeKB;
-            store.index('modified').openCursor().onsuccess = event => {
-                const cursor = event.target.result;
-                if (!cursor) return resolve(ids);
-                const { _id, _permanent, packedData } = cursor.value;
-                if (!_permanent && !_isLegacyIndexRecord(_id)) {
-                    ids.push(_id);
-                    left -= packedData ? packedData.byteLength / 1024 : 0;
-                    if (left <= 0 || ids.length >= 500) return resolve(ids);
-                }
-                cursor.continue();
-            };
-        });
     }
 
     // ---- Events ----
@@ -7818,6 +8430,37 @@ class Collection {
     }
 }
 
+/** By database: how many requests to open or delete it another tab blocks, which does not give up its connection. */
+const _blocked = new Map();
+
+/**
+ * Give up a request to open or delete a database if another tab blocks it, or one of this tab before
+ * it: then it hears nothing. If it has to wait for something else, such as the moving of documents,
+ * that is fine. A request can't be withdrawn, so it is still carried out one day.
+ * @param {IDBOpenDBRequest} request
+ * @param {string} dbName
+ * @param {function()} giveUp
+ * @returns {function()} to be called when the request has its turn
+ */
+function _limitWaiting(request, dbName, giveUp) {
+    let blocked = false;
+    const mark = now => {
+        if (now === blocked) return;
+        blocked = now;
+        _blocked.set(dbName, (_blocked.get(dbName) || 0) + (now ? 1 : -1));
+    };
+    const timer = setInterval(() => {
+        if (!(_blocked.get(dbName) > 0)) return;
+        clearInterval(timer);
+        giveUp();
+    }, Database.BLOCKED_MS);
+    request.onblocked = () => mark(true);
+    return () => {
+        clearInterval(timer);
+        mark(false);
+    };
+}
+
 class Database {
     /**
      * @param {string} name
@@ -7825,8 +8468,8 @@ class Database {
      * @param {TurboSerial} serializer
      * @param {TurboBase64} base64
      * @param {object} [options]
-     * @param {Array<string>} [options.collections] collections to declare up front so
-     *        their object stores are created by the first open instead of one
+     * @param {Array<string|{name: string, packed?: boolean}>} [options.collections] collections to
+     *        declare up front so their object stores are created by the first open instead of one
      *        version bump each
      */
     constructor(name, performanceMonitor, serializer, base64, options = {}) {
@@ -7844,8 +8487,9 @@ class Database {
         this._db = null;
         this._idbVersion = 0;
         this._knownStores = new Set();
-        this._declaredCollections = Array.isArray(options.collections) ? options.collections.slice() : [];
-        for (const name of this._declaredCollections) this._knownStores.add(name);
+        this._toPack = new Set(); // names of collections that are to have their documents in _Pages
+        this._declaredCollections = [];
+        this._declare(options.collections);
         this._cloneResults = options.cloneResults !== false;
         this._ensureStorePromise = null;
         this._openPromise = null;
@@ -7865,6 +8509,24 @@ class Database {
 
         // Database-level encryption
         this._encryption = null;
+    }
+
+    static _checkName(name) {
+        if (_Pages.collectionOf(name) === name) return;
+        throw new LacertaDBError(`'${name}' can't be the name of a collection`, 'INVALID_NAME');
+    }
+
+    /** How long to wait for other tabs to give up their connections. Those of 0.15 and later take milliseconds. */
+    static get BLOCKED_MS() { return 5000; }
+
+    /** @private Take note of what the `collections` option says. */
+    _declare(collections) {
+        for (const entry of Array.isArray(collections) ? collections : []) {
+            const { name, packed } = typeof entry === 'object' && entry !== null ? entry : { name: entry };
+            if (!this._declaredCollections.includes(name)) this._declaredCollections.push(name);
+            this._knownStores.add(name);
+            if (packed) this._toPack.add(name);
+        }
     }
 
     get collections() {
@@ -7919,8 +8581,8 @@ class Database {
             if (storedStores) {
                 const decoded = this._base64.decode(storedStores);
                 const list = this._serializer.deserialize(decoded);
-                // A later version may have written them, and only that may create the stores for its format
-                for (const name of list) if (!name.endsWith('\0packed')) this._knownStores.add(name);
+                // They may be those of a database that has been deleted. What is packed, only the database itself tells
+                for (const name of list) if (_Pages.collectionOf(name) === name) this._knownStores.add(name);
             }
         } catch (_) {
             this._idbVersion = this._idbVersion || 1;
@@ -7994,58 +8656,58 @@ class Database {
      * `version` is undefined). Creates __meta and every known store on upgrade.
      */
     _openIDB(version) {
-        const knownStores = this._knownStores;
         const dbName = `lacertadb_${this.name}`;
         let deleted = false;
+        let moving = []; // the collections whose documents are being moved into pages
 
         const attempt = (v) => new Promise((resolve, reject) => {
             const request = v === undefined ? indexedDB.open(dbName) : indexedDB.open(dbName, v);
-            let blockedTimer = null;
             let settled = false;
+            const proceed = _limitWaiting(request, dbName, () => {
+                settled = true;
+                reject(new LacertaDBError(
+                    'Database open blocked: another tab holds an older version of this database',
+                    'DATABASE_OPEN_BLOCKED'
+                ));
+            });
+            const settle = () => {
+                proceed();
+                if (settled) return false; // we already gave up
+                settled = true;
+                return true;
+            };
 
-            request.onerror = () => {
-                if (blockedTimer) clearTimeout(blockedTimer);
-                if (settled) return;
-                settled = true;
-                reject(request.error || new Error('Failed to open database'));
-            };
-            request.onsuccess = () => {
-                if (blockedTimer) clearTimeout(blockedTimer);
-                if (settled) { request.result.close(); return; } // we already gave up
-                settled = true;
-                resolve(request.result);
-            };
-            request.onblocked = () => {
-                // Another tab holds an older version. Tabs running this version
-                // close on versionchange within milliseconds; give them a moment
-                // instead of hanging forever.
-                if (blockedTimer) return;
-                blockedTimer = setTimeout(() => {
-                    if (settled) return;
-                    settled = true;
-                    reject(new LacertaDBError(
-                        'Database open blocked: another tab holds an older version of this database',
-                        'DATABASE_OPEN_BLOCKED'
-                    ));
-                }, 5000);
-            };
+            request.onerror = () => { if (settle()) reject(request.error || new Error('Failed to open database')); };
+            request.onsuccess = () => { if (settle()) resolve(request.result); else request.result.close(); };
             request.onupgradeneeded = event => {
-                const db = event.target.result;
-                if (event.oldVersion === 0 && (this._identity !== null || this._closed)) {
+                proceed();
+                const { result: db, transaction: tx } = request;
+                const abandon = () => {
                     deleted = true;
-                    event.target.transaction.abort(); // leaves nothing behind
-                    return;
-                }
+                    tx.abort(); // leaves nothing behind
+                };
+                if (event.oldVersion === 0 && (this._identity !== null || this._closed)) return abandon();
                 // Always ensure __meta store exists for metadata persistence
                 if (!db.objectStoreNames.contains('__meta')) {
                     db.createObjectStore('__meta', { keyPath: '_id' }).put(this._newIdentity());
                 }
-                for (const storeName of knownStores) {
-                    if (!db.objectStoreNames.contains(storeName)) {
+                const create = () => {
+                    moving = [];
+                    for (const storeName of this._missingStores(db)) {
                         const store = db.createObjectStore(storeName, { keyPath: '_id' });
                         store.createIndex('modified', '_modified', { unique: false });
+                        const former = _Pages.collectionOf(storeName);
+                        if (former !== storeName && db.objectStoreNames.contains(former)) {
+                            moving.push(former);
+                            _Pages.move(tx.objectStore(former), store, () => db.deleteObjectStore(former));
+                        }
                     }
-                }
+                };
+                if (this._identity === null) return create();
+                // The version may be from one that has been deleted since, and nothing must be moved in the new one
+                tx.objectStore('__meta').get(this._identityKey).onsuccess = event => {
+                    if (this._isOurs(event.target.result)) create(); else abandon();
+                };
             };
         });
 
@@ -8068,6 +8730,12 @@ class Database {
                 this._onDeleted();
                 throw this._closedError();
             }
+            if (moving.length > 0) {
+                // There may be no space for it. They work as they are, too.
+                console.warn(`[LacertaDB] Packing ${moving.join(', ')} failed:`, err);
+                for (const name of moving) this._toPack.delete(name);
+                return this._openIDB(version);
+            }
             throw err instanceof LacertaDBError ? err : new LacertaDBError(
                 'Failed to open database', 'DATABASE_OPEN_FAILED', err
             );
@@ -8075,6 +8743,9 @@ class Database {
     }
 
     get _identityKey() { return `identity_${this.name}`; }
+
+    /** Whether a database is still the one we have opened: another tab may have deleted that, and created a new one. */
+    _isOurs(record) { return !!record && record.identity === this._identity; }
 
     _newIdentity() { return { _id: this._identityKey, identity: _generateULID() }; }
 
@@ -8098,12 +8769,6 @@ class Database {
      */
     async _adoptConnection(db) {
         let lost = false;
-        this._idbVersion = db.version;
-        for (const storeName of db.objectStoreNames) {
-            if (storeName !== '__meta') this._knownStores.add(storeName);
-        }
-        this._persistSchemaHint();
-
         db.onversionchange = event => {
             // Another tab needs a version bump/delete. Release the connection so
             // it isn't blocked; after a version bump the next operation reopens.
@@ -8118,12 +8783,19 @@ class Database {
             if (this._db === db) this._db = null;
         };
 
-        // Another tab may have deleted the database, and created a new one, while this one had no
-        // connection that would have told
         if (this._identity !== null) {
             const record = await Database._readMeta(db, this._identityKey).catch(e => { if (!lost) throw e; });
-            if (!lost && !this._closed && (!record || record.identity !== this._identity)) this._onDeleted();
+            if (!lost && !this._closed && !this._isOurs(record)) this._onDeleted();
+            if (this._closed) return lost;
         }
+
+        this._idbVersion = db.version;
+        const has = name => db.objectStoreNames.contains(name);
+        for (const name of db.objectStoreNames) if (name !== '__meta') this._knownStores.add(name);
+        for (const name of this._knownStores) { // what was known of a former database may be wrong
+            if (!has(name) && _Pages.collectionOf(name) !== name) this._knownStores.delete(name);
+        }
+        this._persistSchemaHint();
         return lost;
     }
 
@@ -8131,20 +8803,45 @@ class Database {
     _persistSchemaHint() {
         _lsSet(this._idbVersionKey, String(this._idbVersion));
         try {
-            const serialized = this._serializer.serializeView(Array.from(this._knownStores));
+            // Older versions would create those of _Pages, too, if the database had been deleted
+            const names = Array.from(this._knownStores).filter(name => _Pages.collectionOf(name) === name);
+            const serialized = this._serializer.serializeView(names);
             _lsSet(this._idbStoresKey, this._base64.encode(serialized));
         } catch (_) { /* best effort */ }
     }
 
+    /** @private */
+    _isPacked(collectionName) {
+        return this._toPack.has(collectionName) || this._knownStores.has(_Pages.storeName(collectionName));
+    }
+
     /**
-     * Ensure an object store exists for a collection. Stores asked for at the
-     * same time are created by a single IDB version bump.
-     * @param {string} storeName
+     * Names of the object stores to be created. A collection has either one with its name or, once its
+     * documents are in _Pages, one for those. It only gets the latter besides the former if somebody asks.
+     * @private
+     */
+    _missingStores(db) {
+        const has = name => db.objectStoreNames.contains(name);
+        const missing = new Set();
+        for (const name of new Set([...Array.from(this._knownStores, _Pages.collectionOf), ...this._toPack])) {
+            const packed = _Pages.storeName(name);
+            if (name === '__meta' ? has(name) : has(packed) || (has(name) && !this._toPack.has(name))) continue;
+            missing.add(name !== '__meta' && this._isPacked(name) ? packed : name);
+        }
+        return Array.from(missing);
+    }
+
+    /**
+     * Ensure the object store of a collection exists, in the layout that was asked for. Stores asked
+     * for at the same time are created by a single IDB version bump.
+     * @param {string} name
      * @returns {Promise<void>}
      */
-    async _ensureStore(storeName) {
-        this._knownStores.add(storeName);
-        while (!(await this._ensureOpen()).objectStoreNames.contains(storeName)) {
+    async _ensureStore(name) {
+        this._knownStores.add(name);
+        for (;;) {
+            const missing = this._missingStores(await this._ensureOpen());
+            if (!missing.some(storeName => _Pages.collectionOf(storeName) === name)) return;
             if (!this._ensureStorePromise) {
                 this._ensureStorePromise = this._createStores().finally(() => { this._ensureStorePromise = null; });
             }
@@ -8164,7 +8861,7 @@ class Database {
             }
             const db = await this._openIDB(nextVersion);
             this._db = db;
-            if (Array.from(this._knownStores).every(name => db.objectStoreNames.contains(name))) return;
+            if (this._missingStores(db).length === 0) return;
         }
         throw new LacertaDBError('Could not create object stores', 'STORE_CREATE_FAILED');
     }
@@ -8173,7 +8870,7 @@ class Database {
      * Initialize once. Concurrent callers share the in-flight promise.
      * @param {object} [options]
      * @param {string} [options.pin] enable database-level encryption
-     * @param {Array<string>} [options.collections] collections to declare
+     * @param {Array<string|{name: string, packed?: boolean}>} [options.collections] collections to declare
      * @returns {Promise<Database>}
      */
     init(options = {}) {
@@ -8194,12 +8891,8 @@ class Database {
     async _init(options) {
         if (this._predecessor) await this._predecessor;
         if (this._closed) throw this._closedError();
-        if (Array.isArray(options.collections)) {
-            for (const name of options.collections) {
-                if (!this._declaredCollections.includes(name)) this._declaredCollections.push(name);
-                this._knownStores.add(name);
-            }
-        }
+        this._declare(options.collections);
+        this._declaredCollections.forEach(Database._checkName);
 
         let encryptionPromise = null;
         try {
@@ -8443,7 +9136,9 @@ class Database {
     // ---- Collections ----
 
     /** @private Create the in-memory handle and catalogue entry (no init, no IDB) */
-    _registerCollection(name) {
+    _registerCollection(name, options) {
+        if (!this._metadata.collections[name]) Database._checkName(name);
+        if (options && options.packed) this._toPack.add(name);
         const collection = this._handles.get(name) || new Collection(name, this);
         this._adoptCollection(collection);
         collection._declared = true;
@@ -8471,6 +9166,16 @@ class Database {
         ));
     }
 
+    /**
+     * @param {string} name
+     * @param {object} [options]
+     * @param {boolean} [options.packed] keep many documents in each record of IndexedDB. Scans, and batches
+     *        of documents with neighbouring ids, get faster; what concerns a single document, or some that
+     *        are scattered over the collection, slower. Existing documents are moved, which takes twice
+     *        their space for a while. If that fails, they stay where they are. Otherwise there is no way
+     *        back: the collection stays like that, with or without this option, even when it is dropped.
+     * @returns {Promise<Collection>}
+     */
     async createCollection(name, options) {
         const existing = this._collections.get(name);
         if (existing && existing._declared) {
@@ -8478,7 +9183,7 @@ class Database {
         }
 
         // Register first so a concurrent getCollection() shares this handle
-        const collection = this._registerCollection(name);
+        const collection = this._registerCollection(name, options);
 
         // Ensure the object store exists in the consolidated IDB
         await this._ensureStore(name);
@@ -8508,16 +9213,25 @@ class Database {
      * The object store is created by the next _ensureStore or IDB open.
      * The collection will lazy-init on first actual operation.
      * @param {string} name
+     * @param {object} [options]
+     * @param {boolean} [options.packed] see createCollection()
      * @returns {Collection}
      */
-    ensureCollection(name) {
-        const existing = this._collections.get(name);
-        if (existing && existing._declared) return existing;
-        const collection = this._registerCollection(name);
-        // Mark store as known — persisted so a warm start creates all stores in one shot
-        if (!this._knownStores.has(name)) {
-            this._knownStores.add(name);
-            this._persistSchemaHint();
+    ensureCollection(name, options) {
+        let collection = this._collections.get(name);
+        if (!collection || !collection._declared) {
+            collection = this._registerCollection(name);
+            // Mark store as known — persisted so a warm start creates all stores in one shot
+            if (!this._knownStores.has(name)) {
+                this._knownStores.add(name);
+                this._persistSchemaHint();
+            }
+        }
+        if (options && options.packed) {
+            this._toPack.add(name);
+            if (collection._initialized || collection._initPromise) { // or that will do it
+                this._ensureStore(name).catch(e => console.warn(`[LacertaDB] Packing ${name} failed:`, e));
+            }
         }
         return collection;
     }
@@ -8533,6 +9247,7 @@ class Database {
         this._handles.set(name, collection);
         collection._pendingIndexes = [];
         collection._declared = false;
+        this._toPack.delete(name);
         await collection._leave(false, () => this._eraseCollection(name));
 
         const legacy = await this._openLegacy(name).catch(() => null);
@@ -8547,7 +9262,7 @@ class Database {
      */
     async _eraseCollection(name) {
         await this._withConnection(db => {
-            // A later version can have further stores for a collection
+            // A later version may have further ones for a collection
             const stores = Array.from(db.objectStoreNames).filter(store => store === name || store.startsWith(`${name}\0`));
             const tx = db.transaction(['__meta', ...stores], 'readwrite');
             const meta = tx.objectStore('__meta');
@@ -8636,15 +9351,7 @@ class Database {
                     await this._ensureStore(collName);
 
                     // An earlier attempt may have got this far, and what is there has been worked with since
-                    await this._withConnection(db => {
-                        const tx = db.transaction(collName, 'readwrite');
-                        const store = tx.objectStore(collName);
-                        store.getAllKeys().onsuccess = event => {
-                            const present = new Set(event.target.result);
-                            for (const doc of oldDocs) if (!present.has(doc._id)) store.put(doc);
-                        };
-                        return _committed(tx);
-                    });
+                    await new DocumentStore(this, collName).bring(oldDocs, () => true);
                 }
                 await this._deleteLegacy(oldDb);
                 migrated++;
@@ -8768,13 +9475,13 @@ class Database {
     }
 
     async _clearAll(previous) {
-        const dropped = new Set([...this._knownStores, ...this.listCollections(), ...this._collections.keys()]);
+        const dropped = new Set([...Array.from(this._knownStores, _Pages.collectionOf), ...this.listCollections(), ...this._collections.keys()]);
         const drops = Array.from(dropped, name => this._dropCollection(name));
         const quick = this._quickStore.clear();
         quick.catch(() => {});
         const others = (async () => {
             // Another tab may have created some
-            for (const name of (await this._ensureOpen()).objectStoreNames) {
+            for (const name of new Set(Array.from((await this._ensureOpen()).objectStoreNames, _Pages.collectionOf))) {
                 if (name !== '__meta' && !dropped.has(name) && !this._handles.has(name)) await this._dropCollection(name);
             }
         })();
@@ -8893,8 +9600,8 @@ class LacertaDB {
      * @param {string} name
      * @param {object} [options]
      * @param {string} [options.pin] enable database-level encryption
-     * @param {Array<string>} [options.collections] declare collections so their
-     *        stores are created by the first open
+     * @param {Array<string|{name: string, packed?: boolean}>} [options.collections] declare collections so
+     *        their stores are created by the first open. For `packed` see Database.createCollection()
      * @returns {Promise<Database>}
      */
     getDatabase(name, options = {}) {
@@ -8976,10 +9683,11 @@ class LacertaDB {
         // receive versionchange and close themselves; a still-blocked delete
         // completes as soon as they do.
         await new Promise((resolve) => {
-            const deleteReq = indexedDB.deleteDatabase(`lacertadb_${name}`);
-            deleteReq.onsuccess = resolve;
-            deleteReq.onerror = resolve;
-            deleteReq.onblocked = resolve;
+            const dbName = `lacertadb_${name}`;
+            const deleteReq = indexedDB.deleteDatabase(dbName);
+            const proceed = _limitWaiting(deleteReq, dbName, resolve);
+            deleteReq.onsuccess = deleteReq.onerror = () => { proceed(); resolve(); };
+            deleteReq.addEventListener('blocked', resolve);
         });
 
         // A tab that was just reconnecting may have written these again, and the database would still be listed

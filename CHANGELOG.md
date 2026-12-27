@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.18.0
+
+Packed collections, for a lot of small documents. Nothing changes for collections you don't ask it for.
+
+- `createCollection(name, { packed: true })` stores many documents in each IndexedDB record. `batchAdd()` of 2,000 documents takes 25 ms instead of 135 ms, and reading 10,000 takes 45 ms instead of 119 ms. Writing documents one after the other gets slower: 300 `add()` take 311 ms instead of 92 ms. The readme says when it pays.
+- `ensureCollection(name, { packed: true })` and `getDatabase(name, { collections: [{ name, packed: true }] })` do the same. All three move the documents of an existing collection over.
+- `collection.packed` tells whether a collection is packed.
+- A packed collection stays packed. 0.17.0 refuses to open one that has documents, with `UNSUPPORTED_STORAGE`. 0.16 and before see an empty collection, and what they add replaces packed documents with the same id. So have older tabs closed or reloaded first.
+- If a tab with 0.14 or before keeps the database from being changed, every operation in the tab that has tried it fails with `DATABASE_OPEN_BLOCKED` after 5 seconds, also `getDatabase()`. So far only the first one did, and the others never came back.
+
 ## 0.17.0
 
 Faster, on [TurboSerial 0.6.0](https://www.npmjs.com/package/@pixagram/turboserial). Databases written by 0.15 and 0.16 open unchanged, and 0.16.0 can still read what this version writes. The first start rebuilds the indexes once, in the background.

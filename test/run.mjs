@@ -1,5 +1,6 @@
 // npm test            the whole suite in Node, on fake-indexeddb
 // npm test -- index   only the tests whose name contains "index"
+// npm test -- --packed [index]   the same with all collections packed
 import 'fake-indexeddb/auto';
 import { readFile } from 'node:fs/promises';
 import { runSuite } from './suite.js';
@@ -37,8 +38,10 @@ const root = new Directory();
 Object.defineProperty(globalThis.navigator, 'storage', { value: { getDirectory: async () => root }, configurable: true });
 
 const library = await import(process.env.LACERTA || '../index.js');
+const words = process.argv.slice(2).filter(word => word !== '--packed');
 const results = await runSuite(library, {
-    only: process.argv[2],
+    only: words[0],
+    packed: process.argv.includes('--packed'),
     fixture: async name => { try { return JSON.parse(await readFile(new URL(`./fixtures/${name}`, import.meta.url))); } catch (e) { return null; } },
     report: r => console.log(`${r.ok ? (r.note ? '-' : '✓') : '✗'} ${r.name} (${r.ms} ms)${r.note ? ` — ${r.note}` : ''}${r.error ? `\n    ${r.error.replace(/\n/g, '\n    ')}` : ''}`)
 });

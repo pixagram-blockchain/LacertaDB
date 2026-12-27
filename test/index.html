@@ -1,6 +1,7 @@
 <!doctype html>
 <!-- Runs the test suite in this browser on dist/browser.min.js: npm run build, then serve the repository
-     (python3 -m http.server) and open /test/. ?only=index runs the tests with "index" in their name. -->
+     (python3 -m http.server) and open /test/. ?only=index runs the tests with "index" in their name,
+     ?packed runs them with all collections packed. -->
 <meta charset="utf-8">
 <title>LacertaDB tests</title>
 <style>body { font: 14px/1.5 system-ui, sans-serif; margin: 2rem } pre { white-space: pre-wrap } .bad { color: #b00020 }</style>
@@ -13,6 +14,7 @@
     await import(params.get('library') || '../dist/browser.min.js');
     const results = await runSuite(window.LACERTA, {
         only: params.get('only'),
+        packed: params.has('packed'),
         fixture: async name => { const r = await fetch(`./fixtures/${name}`); return r.ok ? r.json() : null; },
         report: r => {
             const line = document.createElement('div'); if (!r.ok) line.className = 'bad';

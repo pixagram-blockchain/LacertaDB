@@ -39,7 +39,7 @@ async function rejects(promise, code, msg) {
 
 // ---- helpers ----
 
-let L, lacerta, seq = 0;
+let L, lacerta, packed, seq = 0; // packed: every collection is, in this run
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 function rng(seed) {
     let s = seed >>> 0;
@@ -65,6 +65,20 @@ async function twoTabs(docs, indexes = [], options) {
 }
 const request = r => new Promise((resolve, reject) => { r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
 const txDone = tx => new Promise((resolve, reject) => { tx.oncomplete = resolve; tx.onabort = tx.onerror = () => reject(tx.error); });
+
+// Past LacertaDB: its records, whichever way they are stored
+const storeName = () => (packed ? 'c\0packed' : 'c');
+const rawGet = (c, id) => c._store.get(id);
+const rawPut = (c, record) => c._store.bring([record], () => false);
+async function rawAll(c) { const all = []; for await (const records of c._store.snapshot()) all.push(...records); return all; }
+/** What 0.16.0 does when it stores a document and an index: it knows neither marks nor packed collections. */
+async function writeAs016(name, record, field) {
+    let db = await request(indexedDB.open(`lacertadb_${name}`)); const { version } = db;
+    if (!db.objectStoreNames.contains('c')) { db.close(); const open = indexedDB.open(`lacertadb_${name}`, version + 1); open.onupgradeneeded = () => open.result.createObjectStore('c', { keyPath: '_id' }).createIndex('modified', '_modified'); db = await request(open); }
+    const tx = db.transaction(['c', '__meta'], 'readwrite'); tx.objectStore('c').put({ _created: 1, _modified: 1, ...record }); if (field) tx.objectStore('__meta').put({ _id: `idx\0${name}\0c\0${field}`, _blob: new Uint8Array(3) }); await txDone(tx); db.close();
+}
+/** How large the records of packed collections may get. It is a constant, so this is for all of them. */
+const pageSize = (c, bytes) => Object.defineProperty(c._store._pages.constructor, 'MAX_BYTES', { get: () => bytes, configurable: true });
 
 /** What a killed tab does: nothing that is pending gets written. */
 function crash(instance) {
@@ -555,8 +569,8 @@ test('queries are right about documents that another tab has changed', async () 
 test('an update does not undo what another tab does in between, even if its transaction is repeated', async () => {
     const options = { pin: '1' }, [a, b] = await twoTabs([{ _id: 'd', x: 0, y: 0 }], [], options), { _db: db } = a, { transaction } = db; let n = 0;
     db.transaction = function (names, mode) {
-        const tx = transaction.apply(this, arguments); if (mode !== 'readwrite' || ![].concat(names).includes('c') || n++ > 0) return tx;
-        const { objectStore } = tx; tx.commit = undefined; tx.objectStore = name => { const store = objectStore.call(tx, name), { get } = store; if (name === 'c') store.get = key => { const r = get.call(store, key); r.addEventListener('success', () => tx.abort()); return r; }; return store; }; return tx;
+        const tx = transaction.apply(this, arguments); if (mode !== 'readwrite' || ![].concat(names).includes(storeName()) || n++ > 0) return tx;
+        const { objectStore } = tx; tx.commit = undefined; tx.objectStore = name => { const store = objectStore.call(tx, name), method = packed ? 'openCursor' : 'get', read = store[method]; if (name === storeName()) store[method] = (...args) => { const r = read.apply(store, args); r.addEventListener('success', () => tx.abort()); return r; }; return store; }; return tx;
     };
     const { _store: store } = a, { write } = store; store.write = async function () { store.write = write; await b.update('d', { y: 1 }); return write.apply(this, arguments); };
     await a.update('d', { x: 1 }); ok(n > 1, 'nothing was repeated'); a.clearCache(); const { x, y } = await a.get('d'); eq([x, y], [1, 1]); await b.database.close();
@@ -755,7 +769,7 @@ test('queries that overlap with writes return matches only and do not leave old 
 test('a transaction that fails for no reason of ours is repeated, once and completely', async () => {
     const c = await freshCollection(); await c.createIndex('k', { unique: true }); await c.batchAdd([{ _id: 'a', k: 1 }, { _id: 'b', k: 2 }]);
     const db = c._db, real = db.transaction; let aborted = 0;
-    const abortNext = () => { db.transaction = (...args) => { const tx = real.apply(db, args); if (args[1] === 'readwrite') { delete db.transaction; aborted++; Object.defineProperty(tx, 'commit', { value: undefined }); const s = tx.objectStore('c'); s.get('x').onsuccess = () => { s.get('x').onsuccess = () => { s.get('x').onsuccess = () => tx.abort(); }; }; } return tx; }; };
+    const abortNext = () => { db.transaction = (...args) => { const tx = real.apply(db, args); if (args[1] === 'readwrite') { delete db.transaction; aborted++; Object.defineProperty(tx, 'commit', { value: undefined }); const s = tx.objectStore(storeName()); s.get('x').onsuccess = () => { s.get('x').onsuccess = () => { s.get('x').onsuccess = () => tx.abort(); }; }; } return tx; }; };
     abortNext(); await c.update('a', { k: 5 }); abortNext(); await c.add({ _id: 'c', k: 1 }); abortNext(); await c.delete('b'); abortNext(); await c.batchAdd([{ k: 2 }, { k: 9 }]);
     eq(aborted, 4); eq((await c.getAll()).map(d => d.k).sort(), [1, 2, 5, 9]); await c.update('c', { k: 7 }); await c.add({ k: 1 }); eq(c.metadata.length, 5); for (const k of [1, 2, 5, 7, 9]) eq((await c.query({ k })).length, 1);
 });
@@ -922,13 +936,13 @@ test('a database of an older version that is deleted while it is opened is anoth
 
 test('getAll() returns one state also if the browser aborts it in the middle', async () => {
     const c = await freshCollection(), docs = Array.from({ length: 6000 }, (_, i) => ({ _id: String(10000 + i) })); await c.batchAdd(docs); const { getAll } = IDBObjectStore.prototype, { _db: db } = c; let n = 0;
-    IDBObjectStore.prototype.getAll = function (...args) { const r = getAll.apply(this, args); if (this.name === 'c' && ++n === 4) { this.transaction.abort(); db.transaction('c', 'readwrite').objectStore('c').delete(IDBKeyRange.upperBound('11500')); } return r; };
+    IDBObjectStore.prototype.getAll = function (...args) { const r = getAll.apply(this, args); if (this.name === storeName() && ++n === 4) { this.transaction.abort(); db.transaction(storeName(), 'readwrite').objectStore(storeName()).delete(IDBKeyRange.upperBound('11500')); } return r; };
     try { const found = ids(await c.getAll()); ok(n > 4); ok(found.length > 3000 && found.length < 6000, `${found.length} documents`); eq(found, ids(await c.getAll())); eq(found, ids(docs).slice(-found.length)); } finally { IDBObjectStore.prototype.getAll = getAll; }
 });
 
 test('databases from when every collection had its own are taken over, and those of others left alone', async () => {
     const name = uid('app'), collections = ['notes', 'empty', 'users', 'other'], create = (db, version, store, options, fill) => new Promise((resolve, reject) => { const r = indexedDB.open(db, version); r.onupgradeneeded = () => fill(r.result.createObjectStore(store, options)); r.onsuccess = () => { r.result.close(); resolve(); }; r.onerror = () => reject(r.error); }), exists = async db => { let was = true; const r = indexedDB.open(db); r.onupgradeneeded = () => { was = false; r.transaction.abort(); }; await request(r).then(x => x.close(), () => {}); return was; };
-    let db = await lacerta.getDatabase(name, { collections }); const c = await db.getCollection('notes'); await c.add({ _id: 'new', v: 1 }); const record = await request(c._db.transaction('notes').objectStore('notes').get('new')); await db.close(); if (typeof localStorage !== 'undefined') localStorage.removeItem(`lacertadb_${name}_consolidated`);
+    let db = await lacerta.getDatabase(name, { collections }); const c = await db.getCollection('notes'); await c.add({ _id: 'new', v: 1 }); const record = await rawGet(c, 'new'); await db.close(); if (typeof localStorage !== 'undefined') localStorage.removeItem(`lacertadb_${name}_consolidated`);
     const legacy = docs => store => { store.createIndex('modified', '_modified', { unique: false }); for (const _id of docs) store.put({ ...record, _id }); };
     await create(`${name}_notes`, 1, 'documents', { keyPath: '_id' }, legacy(['old', 'new'])); await create(`${name}_empty`, 1, 'documents', { keyPath: '_id' }, legacy([])); await create(`${name}_users`, 3, 'documents', { keyPath: '_id' }, legacy(['x'])); await create(`${name}_other`, 1, 'things', { autoIncrement: true }, store => store.put({}));
     await quietly(async () => { db = await lacerta.getDatabase(name); }); eq(ids(await (await db.getCollection('notes')).getAll()), ['new', 'old']); eq((await (await db.getCollection('users')).getAll()).length, 0); eq(await Promise.all(collections.map(x => exists(`${name}_${x}`))), [false, false, true, true]);
@@ -955,7 +969,7 @@ test('a collection opened without the PIN does not spoil its indexes', async () 
 test('a unique index keeps working although the data already has a duplicate', async () => {
     const name = uid('db'); let c = await (await lacerta.getDatabase(name, { collections: ['c'] })).getCollection('c'); await c.batchAdd([{ _id: 'a', k: 1 }, { _id: 'b', k: 1 }, { _id: 'c', k: 2 }]); await quietly(() => rejects(c.createIndex('k', { unique: true }), 'UNIQUE_CONSTRAINT_VIOLATION')); eq(await c.getIndexes(), {});
     await c.update('b', { k: 3 }); await c.createIndex('k', { unique: true }); await c.database.close(); // now put the duplicate back, as if an earlier version had let it in
-    const l = new L.LacertaDB(), raw = await l.getDatabase(name), tx = raw._db.transaction(['c', '__meta'], 'readwrite'), s = tx.objectStore('c'), a = await request(s.get('a')); s.put({ ...a, _id: 'b' }); tx.objectStore('__meta').delete(L.IndexManager.savedKey(name, 'c')); await txDone(tx); await l.close();
+    const l = new L.LacertaDB(), raw = await l.getDatabase(name), store = new c._store.constructor(raw, 'c'); await rawPut({ _store: store }, { ...await store.get('a'), _id: 'b' }); const tx = raw._db.transaction('__meta', 'readwrite'); tx.objectStore('__meta').delete(L.IndexManager.savedKey(name, 'c')); await txDone(tx); await l.close();
     await quietly(async () => { c = await (await lacerta.getDatabase(name)).getCollection('c'); await c.indexesReady(); }); eq(c._indexManager.state('k'), 'ready'); eq(ids(await c.query({ k: 1 })).sort(), ['a', 'b']);
     await rejects(c.add({ k: 2 }), 'UNIQUE_CONSTRAINT_VIOLATION'); await rejects(c.add({ k: 1 }), 'UNIQUE_CONSTRAINT_VIOLATION'); await c.update('b', { x: 1 }); await c.update('b', { k: 5 }); eq(ids(await c.query({ k: 1 })), ['a']);
 });
@@ -982,15 +996,14 @@ test('an index asked for while a collection starts is created', async () => {
 test('an index of a tab that knew nothing of it, or of an older version, is built again', async () => {
     const saved = async c => { await c._indexManager.flushPersistence(); await sleep(260); }, reopened = async ({ database: { name } }) => { await lacerta.close(); return (await lacerta.getDatabase(name)).getCollection('c'); };
     let [a, b] = await twoTabs([{ _id: '1', a: 1, b: 1 }]); await a.createIndex('a'); await saved(a); await b.createIndex('b'); await b.add({ _id: '2', a: 1, b: 1 }); await saved(b); await a.createIndex('c'); await saved(a); await b.database.close(); for (let i = 0; i < 2; i++) { a = await reopened(a); await a.indexesReady(); eq(ids(await a.query({ a: 1 })), ['1', '2']); }
-    await saved(a); const tx = a._db.transaction(['c', '__meta'], 'readwrite'), { packedData } = await request(tx.objectStore('c').get('1')); // what 0.16 does
-    tx.objectStore('c').put({ _id: '3', _created: 1, _modified: 1, packedData }); tx.objectStore('__meta').put({ _id: `idx\0${a.database.name}\0c\0a`, _blob: new Uint8Array(3) }); await txDone(tx); for (let i = 0; i < 2; i++) { a = await reopened(a); await a.indexesReady(); eq(ids(await a.query({ a: 1 })), ['1', '2', '3']); }
+    await saved(a); const { packedData } = await rawGet(a, '1'); await writeAs016(a.database.name, { _id: '3', packedData }, 'a'); for (let i = 0; i < 2; i++) { a = await reopened(a); await a.indexesReady(); eq(ids(await a.query({ a: 1 })), ['1', '2', '3']); }
 });
 
 test('what an older version has written is not forgotten because a tab is closed while it builds the indexes again', async () => {
     const saved = async c => { await c._indexManager.flushPersistence(); await sleep(260); }, tab = async name => { const l = new L.LacertaDB(); return (await l.getDatabase(name, { collections: ['c'] })).getCollection('c'); };
     for (const other of [false, true]) {
         const a = await freshCollection(), { name } = a.database; await a.batchAdd(Array.from({ length: 3000 }, (_, k) => ({ _id: 'd' + k, k }))); await a.createIndex('k'); await saved(a);
-        const tx = a._db.transaction(['c', '__meta'], 'readwrite'), { packedData } = await request(tx.objectStore('c').get('d7')); tx.objectStore('c').put({ _id: 'x', _created: 1, _modified: 1, packedData }); tx.objectStore('__meta').put({ _id: `idx\0${name}\0c\0k`, _blob: new Uint8Array(3) }); await txDone(tx); // 0.16
+        const { packedData } = await rawGet(a, 'd7'); await writeAs016(name, { _id: 'x', packedData }, 'k');
         const b = await tab(name); eq(b._indexManager.state('k'), 'rebuilding'); while (await request(b._db.transaction('__meta').objectStore('__meta').get(`idx\0${name}\0c\0k`))) await sleep(0);
         if (other) { await a.add({ _id: 'y', k: 7 }); await a._indexManager.flushPersistence(); } await b.database.close(); await a.database.close(); // while b was still reading, or right after
         for (let i = 0; i < 2; i++) { const c = await tab(name); await c.indexesReady(); eq(ids(await c.query({ k: 7 })).sort(), other ? ['d7', 'x', 'y'] : ['d7', 'x'], `${other} ${i}`); await c.database.close(); }
@@ -1180,7 +1193,7 @@ test('encrypted databases', async () => {
     let db = await lacerta.getSecureDatabase(name, '1234', null, cfg, { collections: ['c'] }); let c = await db.getCollection('c'); ok(db.isEncrypted);
     await c.createIndex('k', { type: 'hash' }); const id = await c.add({ secret: 'pixel-secret', k: 1, l: [1] }); await c.batchAdd(Array.from({ length: 60 }, (_, i) => ({ _id: 'e' + i, k: i % 3, i }))); await c.batchAdd([{ _id: 'cz', t: 'q'.repeat(3000) }], { compressed: true });
     await Promise.all([c.update(id, { a: 1 }), c.update(id, { b: 2 })]); await c.batchUpdate([{ id: 'e1', data: { x: 1 } }]); await c.delete('e2');
-    const raw = await request(db._db.transaction('c').objectStore('c').get(id)); ok(raw._encrypted); ok(!new TextDecoder('latin1').decode(raw.packedData).includes('pixel-secret'), 'plaintext on disk');
+    const raw = await rawGet(c, id); ok(raw._encrypted); ok(!new TextDecoder('latin1').decode(raw.packedData).includes('pixel-secret'), 'plaintext on disk');
     await db.storePrivateKey('w', 'the-key', 'aad'); eq(await db.getPrivateKey('w', 'aad'), 'the-key'); await rejects(db.getPrivateKey('w', 'bad'), 'AAD_MISMATCH');
     await rejects(db.changePin('nope', '5'), 'INVALID_PIN'); await db.changePin('1234', '5678'); await db.close();
     await rejects(lacerta.getSecureDatabase(name, '1234', null, cfg), 'INVALID_PIN');
@@ -1193,7 +1206,7 @@ test('encrypted databases', async () => {
 
 test('an unreadable document is skipped by scans and never silently emptied', async () => {
     const c = await freshCollection(); await c.batchAdd([{ _id: 'a', v: 1 }, { _id: 'b', v: 1 }]);
-    const tx = c._db.transaction('c', 'readwrite'), s = tx.objectStore('c'); const rec = await request(s.get('b')); rec.packedData = new Uint8Array([9, 9, 9]); s.put(rec); await txDone(tx); c.clearCache();
+    await rawPut(c, { ...await rawGet(c, 'b'), packedData: new Uint8Array([9, 9, 9]) }); c.clearCache();
     await quietly(async () => {
         eq(ids(await c.query({ v: 1 })), ['a']); eq(ids(await c.getAll()), ['a']); await rejects(c.get('b'), 'UNPACK_FAILED'); await rejects(c.update('b', { w: 1 }), 'UNPACK_FAILED');
         eq((await c.batchUpdate([{ id: 'b', data: { w: 1 } }]))[0].success, false); await c.createIndex('v'); eq(ids(await c.query({ v: 1 })), ['a']); await c.delete('b');
@@ -1296,7 +1309,7 @@ test('clearAll also empties collections that were not used yet', async () => {
 /** What has to hold at any time when nothing is going on. */
 async function consistent(c, r) {
     const all = await c.getAll(); eq(c.metadata.length, all.length, 'count');
-    const records = await request(c._db.transaction(c.name).objectStore(c.name).getAll()), kb = records.reduce((n, x) => n + x.packedData.byteLength / 1024, 0);
+    const records = await rawAll(c), kb = records.reduce((n, x) => n + x.packedData.byteLength / 1024, 0);
     ok(Math.abs(kb - c.metadata.sizeKB) < 0.01, `size ${c.metadata.sizeKB} instead of ${kb}`);
     const cached = []; for (const d of all) cached.push(await c.get(d._id)); eq(cached, all, 'cached documents');
     for (let k = 0; k < 25; k++) { const f = FILTERS(r); eq(ids((await c.query(f)).sort(byId)), ids(all.filter(d => L.queryEngine.evaluateSlow(d, f))), show(f)); }
@@ -1377,18 +1390,147 @@ test('a database written by 0.16.0 opens unchanged', async env => {
     const s = await lacerta.getSecureDatabase('fixsec', want.pin); const sc = await s.getCollection('vault'); eq((await sc.getAll()).map(x => x.v), want.vault); eq(await s.getPrivateKey('w', 'aad'), 'the-key');
 });
 
-test('a collection stored by a later version is left alone, and can be dropped', async () => {
-    const name = uid('db'), db = await lacerta.getDatabase(name), c = await db.createCollection('c'); await c.add({ _id: '1' }); const other = await (await new L.LacertaDB().getDatabase(name)).createCollection('c\0packed'); await other.add({ _id: 'x' }); // the store it would use
-    for (const running of [true, false]) {
-        const l = new L.LacertaDB(), d = running ? db : await l.getDatabase(name), all = d.ensureCollection('c'); await rejects(all.getAll(), 'UNSUPPORTED_STORAGE'); await rejects(all.add({}), 'UNSUPPORTED_STORAGE'); await rejects(all.get('x'), 'UNSUPPORTED_STORAGE'); await rejects(all.update('1', {}), 'UNSUPPORTED_STORAGE');
-        await rejects(d.export(), 'UNSUPPORTED_STORAGE'); if (running) continue; await rejects(d.getCollection('c'), 'UNSUPPORTED_STORAGE');
-        await d.dropCollection('c'); await all.add({ _id: '2' }); eq(ids(await all.getAll()), ['2']); await l.close();
+// ======================== packed collections ========================
+
+test('a packed collection stores many documents in each record, and stays packed', async () => {
+    const name = uid('db'); let db = await lacerta.getDatabase(name), c = await db.createCollection('c', { packed: true }); pageSize(c, 24576); ok(c.packed); if (!packed) ok(!(await db.createCollection('other')).packed);
+    const docs = Array.from({ length: 5000 }, (_, i) => ({ _id: 'd' + String(i).padStart(5, '0'), i, text: 'x'.repeat(i % 100) })); await c.batchAdd(docs, { permanent: true }); await c.createIndex('i', { type: 'btree' });
+    const pages = () => request(c._db.transaction('c\0packed').objectStore('c\0packed').getAll()), all = await pages(); ok(all.length < 40, `${all.length} records`); eq(all[0]._id, -Infinity); eq(all.flatMap(p => p.ids), docs.map(d => d._id)); ok(all.every(p => p.bytes.length <= 24576));
+    const check = async () => { ok(c.packed); eq((await c.getAll()).map(d => d.i), docs.map(d => d.i)); const d = await c.get('d04321'); eq([d.i, d._permanent], [4321, true]); eq((await c.query({ i: { $gte: 4990 } }, { sort: { i: -1 }, limit: 2 })).map(x => x.i), [4999, 4998]); eq(c.metadata.length, 5000); }; await check();
+    await db.close(); db = await lacerta.getDatabase(name); c = await db.getCollection('c'); await check(); eq(Array.from(c._db.objectStoreNames).filter(s => s.startsWith('c')), ['c\0packed']);
+    await db.dropCollection('c'); eq(db.listCollections().includes('c'), false); c = await db.createCollection('c'); ok(c.packed); eq(await c.getAll(), []); eq(await pages(), []); await c.add({ _id: 'a' }); await db.clearAll(); eq(await pages(), []);
+});
+
+test('a document that cannot be stored does not take the others of a packed collection with it', async () => {
+    const c = await (await freshDb()).createCollection('c', { packed: true }), result = await c.batchAdd([{ _id: 'a' }, { _id: 'b', _attachments: [{ path: 'x', f() {} }] }, { _id: 'd' }], { preserveMeta: true }); eq(result.map(r => r.success), [true, false, true]); eq(ids(await c.getAll()), ['a', 'd']); await c.add({ _id: 'e' }); eq(c.metadata.length, 3);
+    const outcomes = await Promise.allSettled([c.update('a', { v: 1 }, { attachments: [{ name: 'x', type: () => 1, data: new Uint8Array(1) }] }), c.update('d', { v: 2 })]); eq(outcomes.map(o => o.status), ['rejected', 'fulfilled']); eq(outcomes[0].reason.originalError.name, 'DataCloneError'); eq((await c.getAll()).map(d => d.v), [undefined, 2, undefined]);
+});
+
+test('documents move into the packed collection, also while other tabs are using it', async () => {
+    if (packed) return 'skipped: these are packed from the start';
+    for (const how of ['create', 'ensure', 'declare']) {
+        const [a, b] = await twoTabs(Array.from({ length: 2500 }, (_, i) => ({ _id: 'd' + i, k: i % 7 })), [['k']]), { name } = a.database; await a.update('d5', { x: 1 }, { permanent: true }); await b.query({ k: 1 }); await a._indexManager.flushPersistence();
+        const l = new L.LacertaDB(), r = rng(5); let stop = false, n = 0; const busy = [a, b].map(async (c, i) => { while (!stop) { await c.add({ _id: `${i}-${n}`, k: 9 }); n++; await c.update('d' + r.int(2500), { y: i }); } }), done = Promise.all(busy); done.catch(() => {});
+        const db = await l.getDatabase(name, how === 'declare' ? { collections: ['x', { name: 'c', packed: true }] } : {}); if (how === 'create') await db.createCollection('c', { packed: true }); const c = how === 'ensure' ? db.ensureCollection('c', { packed: true }) : await db.getCollection('c'); await c.query({ k: 1 }); ok(c.packed);
+        await sleep(20); stop = true; await done; for (const x of [a, b, c]) { x.clearCache(); ok(x.packed); eq((await x.getAll()).length, 2500 + n, how); eq((await x.query({ k: 3 })).length, 357); } const d = await c.get('d5'); eq([d.x, d._permanent], [1, true]);
+        eq(Array.from(c._db.objectStoreNames).filter(s => s.startsWith('c')), ['c\0packed']); await b.database.close(); await l.close();
     }
-    eq(await request(db._db.transaction('c\0packed').objectStore('c\0packed').count()), 0); await other.database.close();
+    const c = await freshCollection(); await c.batchAdd([{ _id: '1' }, { _id: '2' }]); eq(c.database.ensureCollection('c', { packed: true }), c); await c.add({ _id: '3' }); ok(c.packed); eq(ids(await c.getAll()), ['1', '2', '3']); await sleep(20); eq(c._db.objectStoreNames.contains('c'), false); eq(ids(await c.getAll()), ['1', '2', '3']);
+});
+
+test('a collection goes on as it is if its documents cannot be moved', async () => {
+    if (packed) return 'skipped: these are packed from the start';
+    const c = await freshCollection(), db = c.database; await c.batchAdd([{ _id: '1' }, { _id: '2' }]); const { deleteObjectStore } = Object.getPrototypeOf(db._db), proto = Object.getPrototypeOf(db._db);
+    proto.deleteObjectStore = () => { throw new Error('no space'); }; try { await quietly(async () => { db.ensureCollection('c', { packed: true }); await sleep(50); const l = new L.LacertaDB(), other = await (await l.getDatabase(db.name, { collections: [{ name: 'c', packed: true }] })).createCollection('e', { packed: true }); ok(other.packed); ok(!(await other.database.getCollection('c')).packed); await l.close(); }); } finally { proto.deleteObjectStore = deleteObjectStore; }
+    ok(!c.packed); await c.add({ _id: '3' }); eq(ids(await c.getAll()), ['1', '2', '3']); await db.createCollection('d'); ok(!c.packed); db.ensureCollection('c', { packed: true }); await sleep(50); ok(c.packed); eq(ids(await c.getAll()), ['1', '2', '3']);
+});
+
+test('indexes from before the documents were moved are built again', async () => {
+    if (packed) return 'skipped: these are packed from the start';
+    let c = await freshCollection(); const { database: db } = c; await c.createIndex('k'); await c.add({ _id: '1', k: 1 }); await c.flush(); await writeAs016(db.name, { _id: 'untold', packedData: (await rawGet(c, '1')).packedData });
+    db.ensureCollection('c', { packed: true }); await sleep(50); ok(c.packed); await c.add({ _id: '2', k: 1 }); await db.close();
+    for (const state of ['rebuilding', 'restoring']) { c = await (await lacerta.getDatabase(db.name)).getCollection('c'); eq(c._indexManager.state('k'), state); await c.indexesReady(); eq(ids(await c.query({ k: 1 })), ['1', '2', 'untold']); await c.database.close(); }
+});
+
+test('what an older version adds to a packed collection is taken over', async () => {
+    const name = uid('db'), db = await lacerta.getDatabase(name); let c = await db.createCollection('c', { packed: true }); await c.batchAdd(Array.from({ length: 100 }, (_, i) => ({ _id: 'd' + i, k: 1 }))); await c.add({ _id: 'x', k: 2 }); await c.createIndex('k'); await c.flush(); const { packedData } = await rawGet(c, 'x');
+    await writeAs016(name, { _id: 'new', packedData, _permanent: false, _attachments: [] }); await writeAs016(name, { _id: 'd1', packedData }); await writeAs016(name, { _id: 'd2', packedData, _modified: Date.now() + 1000 }); eq((await c.getAll()).length, 101); await db.close();
+    for (let i = 0; i < 2; i++) { const l = new L.LacertaDB(); c = await (await l.getDatabase(name)).getCollection('c'); eq((await c.getAll()).length, 102); eq(c.metadata.length, 102); eq(ids(await c.query({ k: 2 })).sort(), ['d2', 'new', 'x']); await c.indexesReady(); eq(ids(await c.query({ k: 2 })).sort(), ['d2', 'new', 'x']); eq(await request(c._db.transaction('c').objectStore('c').count()), 0); await l.close(); }
+    // also if a tab dies when it has just done so. What was saved of the indexes is void
+    const blobs = async db => (await request(db._db.transaction('__meta').objectStore('__meta').getAllKeys(IDBKeyRange.bound(...L.IndexManager.blobRange(name, 'c'))))).length;
+    await writeAs016(name, { _id: 'z', packedData }); const l = new L.LacertaDB(), dying = await l.getDatabase(name); eq(await blobs(dying), 1); const { createdAt } = dying.metadata.collections.c; await dying.ensureCollection('c')._store.adopt(); eq(await blobs(dying), 0); crash(l); await sleep(5);
+    const next = await lacerta.getDatabase(name); c = await next.getCollection('c'); eq([c.metadata.length, c.metadata.createdAt], [103, createdAt]); await c.indexesReady(); eq(ids(await c.query({ k: 2 })).length, 4); await c.delete('z'); await next.close();
+    // there may be no space to take it over: the others can still be used
+    await writeAs016(name, { _id: 'more', packedData }); const { put } = IDBObjectStore.prototype; IDBObjectStore.prototype.put = function (...args) { if (this.name === 'c\0packed') throw new Error('no space'); return put.apply(this, args); };
+    try { await quietly(async () => { const l = new L.LacertaDB(); c = await (await l.getDatabase(name)).getCollection('c'); eq((await c.getAll()).length, 102); eq((await c.get('new')).k, 2); await l.close(); }); } finally { IDBObjectStore.prototype.put = put; }
+    c = await (await lacerta.getDatabase(name)).getCollection('c'); eq((await c.getAll()).length, 103); await writeAs016(name, { _id: 'late', packedData }); await c.clear({ force: true }); await c.database.close(); eq(await (await (await lacerta.getDatabase(name)).getCollection('c')).getAll(), []);
+});
+
+test('a scan of a packed collection finds every document once while others are added in between', async () => {
+    for (let seed = 1; seed <= 12; seed++) {
+        const r = rng(seed), db = await freshDb(), c = await db.createCollection('c', { packed: true }), id = () => String(r()).slice(2), old = Array.from({ length: 300 }, () => ({ _id: id(), n: 1 })); pageSize(c, 1500); await c.batchAdd(old);
+        const found = []; for await (const page of c._store.pages(r.pick([1, 1, 5, 100, 1000]))) { found.push(...page); if (found.length < 100 || r() < 0.3) await c.batchAdd(Array.from({ length: r.pick([1, 1000]) }, () => ({ _id: id(), n: 2 }))); }
+        const all = ids(found); eq(all, [...new Set(all)].sort(), 'in order, and no document twice'); const has = new Set(all); eq(old.filter(d => !has.has(d._id)), []); pageSize(c, 24576);
+    }
+    // or replaced, by which they get into other pages
+    for (const size of [1500, 24576]) {
+        const c = await (await freshDb()).createCollection('c', { packed: true }), docs = Array.from({ length: 3000 }, (_, i) => ({ _id: String(10000 + i), v: 'x'.repeat(50) })); pageSize(c, size); await c.batchAdd(docs.filter((_, i) => i * 7919 % 3000 % 2)); await c.batchAdd(docs.filter((_, i) => !(i * 7919 % 3000 % 2)));
+        const found = []; let n = 0; for await (const page of c._store.pages(100)) { found.push(...page); if (n++ === 0) { await c.batchDelete(ids(docs)); await c.batchAdd(docs); } } eq(ids(found), ids(docs)); pageSize(c, 24576);
+    }
+});
+
+test('a collection is only packed if somebody asks for it', async () => {
+    if (packed) return 'skipped: here, somebody always does';
+    const plain = async (name, n) => { const l = new L.LacertaDB(), db = await l.getDatabase(name), c = await db.getCollection('c'); await db.createCollection(uid('new')); ok(!c.packed); eq((await c.getAll()).length, n); eq(db._db.objectStoreNames.contains('c\0packed'), false); await l.close(); };
+    // Another tab remembers a database that has been deleted, in which it was
+    for (const act of [b => b.getAll(), async b => { b.database.ensureCollection('z'); await b.getAll(); }, b => b.database.createCollection('z')]) for (const versions of [0, 3]) {
+        const [a, b] = await twoTabs([{ _id: '1' }]), { name } = a.database; a.database.ensureCollection('c', { packed: true }); await a.getAll(); while (!a._db || a._db.objectStoreNames.contains('c')) await sleep(1); await b.add({ _id: '2' }); ok(b.packed);
+        for (let i = 0; i < versions; i++) await b.database.createCollection('b' + i); await a.getAll(); await a.database.createCollection('x'); eq(b.database._db, null); await lacerta.dropDatabase(name); const db = await lacerta.getDatabase(name, { collections: ['c'] }), c = await db.getCollection('c'); await c.batchAdd([{ _id: '1' }, { _id: '2' }]);
+        b.clearCache(); await rejects(() => act(b), 'DATABASE_CLOSED'); eq(ids(await c.getAll()), ['1', '2']); ok(!c.packed); await db.close(); await plain(name, 2);
+    }
+    const db = await freshDb({ collections: ['c'] }); await (await db.getCollection('c')).add({}); await db.close(); await rejects(lacerta.getDatabase(db.name, { collections: ['c\0packed'] }), 'INVALID_NAME'); await plain(db.name, 1);
+    // One that reconnects just when the database is deleted leaves its list of stores behind
+    const old = await freshDb({ collections: [{ name: 'c', packed: true }] }), key = `lacertadb_${old.name}_idb_stores`; await (await old.getCollection('c')).add({}); const list = localStorage.getItem(key); ok(list); await lacerta.dropDatabase(old.name); eq(localStorage.getItem(key), null); localStorage.setItem(key, list); const next = await lacerta.getDatabase(old.name, { collections: ['c'] }); await (await next.getCollection('c')).add({}); await next.close(); await plain(old.name, 1);
+    // but then also if it was dropped before, and has been used again since
+    const c = await freshCollection(); await c.add({ _id: '1' }); await c.database.dropCollection('c'); await c.add({ _id: '2' }); c.database.ensureCollection('c', { packed: true }); await sleep(50); eq(ids(await c.getAll()), ['2']); ok(c._db.objectStoreNames.contains('c\0packed'));
+});
+
+test('a tab that does not give up its connection is reported, by every operation that has to wait for it', async () => {
+    const c = await freshCollection(), db = c.database, other = await db.createCollection('other'), get = Object.getOwnPropertyDescriptor(L.Database, 'BLOCKED_MS'), said = [], { warn } = console; await c.add({ _id: '1' }); const old = await request(indexedDB.open(`lacertadb_${db.name}`));
+    Object.defineProperty(L.Database, 'BLOCKED_MS', { get: () => 100, configurable: true }); console.warn = (...args) => { said.push(args.join(' ')); };
+    try { if (packed) await rejects(db.createCollection('new'), 'DATABASE_OPEN_BLOCKED'); else { db.ensureCollection('c', { packed: true }); await sleep(200); ok(/Packing c failed.*blocked/.test(said[0]), said[0]); } await rejects(c.add({}), 'DATABASE_OPEN_BLOCKED'); await rejects(other.getAll(), 'DATABASE_OPEN_BLOCKED');
+        // neither does whoever tries it with a new one hang, or try several times when something has to be saved
+        await rejects(new L.LacertaDB().getDatabase(db.name), 'DATABASE_OPEN_BLOCKED'); c._metadata._dirty = true; const { open } = indexedDB; let opened = 0; Object.defineProperty(indexedDB, 'open', { value: (...args) => { opened++; return open.apply(indexedDB, args); }, configurable: true }); try { await rejects(db.flush(), 'DATABASE_OPEN_BLOCKED'); } finally { delete indexedDB.open; } ok(opened <= 2, `${opened} attempts`);
+        const { name } = await freshDb(), raw = await request(indexedDB.open(`lacertadb_${name}`)); await lacerta.dropDatabase(name); await rejects(lacerta.getDatabase(name), 'DATABASE_OPEN_BLOCKED'); await lacerta.dropDatabase(name); raw.close(); await lacerta.getDatabase(name); }
+    finally { old.close(); Object.defineProperty(L.Database, 'BLOCKED_MS', get); console.warn = warn; }
+    await sleep(50); await c.add({ _id: '2' }); eq(ids(await c.getAll()), ['1', '2']); eq(await other.getAll(), []); ok(c.packed); await sleep(120); eq((await other.getAll()).length, 0);
+});
+
+test('documents take the time they need to be moved', async () => {
+    if (packed) return 'skipped: these are packed from the start';
+    const c = await freshCollection(), db = c.database, get = Object.getOwnPropertyDescriptor(L.Database, 'BLOCKED_MS'), said = [], { warn } = console; await c.batchAdd(Array.from({ length: 4000 }, (_, i) => ({ i }))); const old = await request(indexedDB.open(`lacertadb_${db.name}`)); let moved = 0; const { deleteObjectStore } = IDBDatabase.prototype;
+    Object.defineProperty(L.Database, 'BLOCKED_MS', { get: () => 20, configurable: true }); console.warn = (...args) => { said.push(args.join(' ')); }; IDBDatabase.prototype.deleteObjectStore = function (...args) { moved = performance.now(); return deleteObjectStore.apply(this, args); };
+    try { setTimeout(() => old.close(), 10); const start = performance.now(); db.ensureCollection('c', { packed: true }); await sleep(1); eq((await c.getAll()).length, 4000); ok(c.packed); ok(moved - start > 20, 'too fast to tell'); eq(said, []); }
+    finally { Object.defineProperty(L.Database, 'BLOCKED_MS', get); console.warn = warn; IDBDatabase.prototype.deleteObjectStore = deleteObjectStore; }
+});
+
+test('a packed collection starts over when only its database was deleted, and counts what an older version could not delete', async () => {
+    const name = uid('db'), options = { collections: [{ name: 'c', packed: true }] }, start = async () => { const l = new L.LacertaDB(); return [l, await (await l.getDatabase(name, options)).getCollection('c')]; };
+    let [l, c] = await start(); await c.batchAdd([{ _id: '1', k: 1 }, { _id: '2', k: 2 }]); await c.createIndex('k'); await l.close(); await request(indexedDB.deleteDatabase(`lacertadb_${name}`)); [l, c] = await start(); ok(c.packed); eq(await c.getAll(), []);
+    await c.batchAdd([{ _id: '1', k: 1 }, { _id: '2', k: 2 }]); await c.createIndex('k'); await l.close(); const meta = async change => { const db = await request(indexedDB.open(`lacertadb_${name}`)), tx = db.transaction('__meta', 'readwrite'); change(tx.objectStore('__meta')); await txDone(tx); db.close(); };
+    await meta(s => s.delete(`collmeta_${name}_c`)); [l, c] = await start(); eq(c.metadata.length, 2); ok(c.metadata.sizeKB > 0); eq(c._indexManager.state('k'), 'restoring'); await c.indexesReady(); eq(ids(await c.query({ k: 2 })), ['2']); await l.close();
+    const range = L.IndexManager.blobRange(name, 'c'); await meta(s => { s.openCursor(IDBKeyRange.bound(...range)).onsuccess = e => { const cursor = e.target.result; if (cursor) { const { _packed, ...record } = cursor.value; ok(_packed); cursor.update(record); cursor.continue(); } }; }); // an index that 0.17 has built, next to a packed collection that was empty when it looked
+    [l, c] = await start(); eq(c._indexManager.state('k'), 'rebuilding'); await c.indexesReady(); eq(ids(await c.query({ k: 2 })), ['2']); await rejects(l._databases.get(name).createCollection('x\0packed'), 'INVALID_NAME'); await l.close();
+    const db = await freshDb({ collections: [{ name: '__meta', packed: true }] }); ok(db._db.objectStoreNames.contains('__meta'));
+});
+
+test('pages hold what was written, in order, whatever other tabs do to them', async () => {
+    const [a, b] = await twoTabs([]), db = a.database; db.ensureCollection('c', { packed: true }); while (!a._db || a._db.objectStoreNames.contains('c')) await sleep(1); const Store = a._store.constructor; pageSize(a, 600);
+    let deleted; const { write } = Store.prototype; await a.add({ _id: 'x' }); a._store.write = function ([op], done) { const { edit } = op; op.edit = record => (deleted = edit(record)); return write.call(this, [op], done); }; await a.delete('x'); eq(typeof deleted, 'symbol');
+    try {
+        for (let seed = 1; seed <= 6; seed++) {
+            const r = rng(seed), stores = [a, b].map(c => { const s = new Store(c.database, 'c'); s.indexManager = { marker: () => () => {}, covers: () => true, markLost() {} }; return s; }), model = new Map(); await stores[0].write([{ kind: 'clear' }]);
+            const key = () => r.pick([() => 'k' + String(r.int(400)).padStart(3, '0'), () => r.int(50), () => -r.int(9), () => new Date(r.int(9)), () => [r.int(3), 'x'], () => 'z' + seed])(), name = k => (k instanceof Date ? `date ${k.getTime()}` : typeof k + String(k)), sorted = () => [...model.values()].sort((x, y) => indexedDB.cmp(x._id, y._id));
+            const record = _id => ({ _id, _created: 5, _modified: r.int(1e6), packedData: new Uint8Array(r() < 0.03 ? 900 : r() < 0.1 ? 450 : r.int(80)).fill(r.int(256)), ...(r() < 0.1 ? { _permanent: true } : {}) });
+            for (let round = 0; round < 60; round++) {
+                const ops = Array.from({ length: r.pick([1, 1, 2, 30]) }, () => {
+                    const _id = key(), kind = r.pick(['put', 'add', 'edit', 'edit']), next = record(_id), n = name(_id);
+                    if (kind !== 'edit') { const fails = kind === 'add' && model.has(n); if (!fails) model.set(n, next); return { kind, record: next, fails }; }
+                    const what = r() < (round % 20 < 10 ? 0.2 : 0.7) ? 'delete' : 'replace', before = model.get(n); if (what === 'delete') model.delete(n); else model.set(n, next);
+                    return { kind, key: _id, edit: now => { eq(now, before); return what === 'delete' ? (now ? deleted : null) : next; }, fails: false };
+                }), s = r.pick(stores); await s.write(ops); for (const op of ops) if (op.fails ? !op.error || op.error.name !== 'ConstraintError' : op.error) throw op.error || new Error('added twice');
+                if (r() < 0.02) { await s.write([{ kind: 'clear' }]); model.clear(); }
+                if (round % 5 > 0) continue; const want = sorted(), t = r.pick(stores), wanted = Array.from({ length: 20 }, key), found = await t.getMany(wanted); eq(found, wanted.map(k => model.get(name(k)))); const got = []; for await (const page of t.pages(r.pick([1, 7, 1000]))) got.push(...page); eq(got, want); const some = []; for await (const page of t.snapshot(9)) some.push(...page); eq(some, want.slice(0, 9));
+                const time = r.int(1e6), since = await t.idsSince(time, 1e6); if (since) eq(since.map(name).sort(), want.filter(x => x._modified >= time).map(x => name(x._id)).sort()); const times = new Map(want.map(x => [name(x._id), x._modified])), old = (await t.oldest(1000)).map(id => times.get(name(id))); eq(old, want.filter(x => !x._permanent).map(x => x._modified).sort((x, y) => x - y).slice(0, old.length)); eq(old.length > 0, want.some(x => !x._permanent)); eq((await t.measure()).length, want.length);
+                const pages = await request(a._db.transaction('c\0packed').objectStore('c\0packed').getAll()); pages.forEach((p, i) => { ok(p.ids.length > 0); ok(indexedDB.cmp(p._id, p.ids[0]) <= 0); if (i > 0) ok(indexedDB.cmp(pages[i - 1].ids.at(-1), p._id) < 0); ok(p.bytes.length + 64 * p.ids.length <= 600 || p.ids.length === 1); eq(p._modified, Math.max(...p.modified)); });
+            }
+        }
+    } finally { pageSize(a, 24576); await b.database.close(); }
 });
 
 export async function runSuite(library, env = {}) {
-    L = library; const results = []; env.fixture = env.fixture || (async () => null);
+    L = library; packed = !!env.packed; const results = [], { _registerCollection } = L.Database.prototype; env.fixture = env.fixture || (async () => null);
+    if (packed) L.Database.prototype._registerCollection = function (name) { const c = _registerCollection.call(this, name, { packed: true }); pageSize(c, 2000); return c; };
     for (const t of tests) {
         if (env.only && !t.name.toLowerCase().includes(env.only.toLowerCase())) continue;
         lacerta = new L.LacertaDB(); const start = performance.now(); let error = null, note;
@@ -1397,5 +1539,6 @@ export async function runSuite(library, env = {}) {
         const res = { name: t.name, ok: !error, note: typeof note === 'string' ? note : undefined, ms: Math.round(performance.now() - start), error: error && `${error.message}${error instanceof AssertionError ? '' : '\n' + (error.stack || '')}` + (error.originalError ? `\n  caused by: ${error.originalError.stack || error.originalError}` : '') };
         results.push(res); if (env.report) env.report(res);
     }
+    L.Database.prototype._registerCollection = _registerCollection;
     return results;
 }
