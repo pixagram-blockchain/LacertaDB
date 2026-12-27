@@ -2,7 +2,7 @@
   <img src="https://raw.githubusercontent.com/pixagram-blockchain/LacertaDB/main/logo.webp?raw=true" alt="LacertaDB Logo" width="800"/>
 </p>
 
-<h1 align="center">LacertaDB 0.17.0</h1>
+<h1 align="center">LacertaDB 0.18.0</h1>
 
 <p align="center">
   <strong>A high-performance, browser-native document database with encryption, indexing, and MongoDB-like queries.</strong>
@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.17.0-blue.svg" alt="Version"/>
+  <img src="https://img.shields.io/badge/version-0.18.0-blue.svg" alt="Version"/>
   <img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License"/>
   <img src="https://img.shields.io/badge/platform-browser-orange.svg" alt="Browser Only"/>
   <img src="https://img.shields.io/badge/encryption-AES--GCM--256-red.svg" alt="Encryption"/>
@@ -68,6 +68,7 @@ LacertaDB is a **browser-native** document database built for Web3 applications,
 
 ### Storage
 - **IndexedDB** backend: one connection per database, concurrent operations share transactions
+- **Packed collections** with many documents in each IndexedDB record, for a lot of small documents
 - **OPFS** (Origin Private File System) for binary attachments
 - **QuickStore** for synchronous access to small data, kept in memory and persisted to IndexedDB
 - Automatic space management with configurable limits
@@ -139,6 +140,31 @@ Median times in Chrome 159 on a virtual machine with 4 cores, with 10,000 docume
 | Read 5,000 encrypted documents | 158 ms | 98 ms | **1.6×** |
 | Add 1,000 compressed documents | 163 ms | 134 ms | **1.2×** |
 | Read 3,000 compressed documents | 402 ms | 147 ms | **2.7×** |
+
+#### Packed collections compared with others
+
+[Packed collections](#api-reference) are made for reading and adding a lot of small documents at once. Measured in the same way, but in another run, so don't compare the numbers with those above:
+
+| Operation | Default | Packed | Speedup |
+|-----------|--------:|-------:|--------:|
+| Add 2,000 documents, `batchAdd()` | 135 ms | 25 ms | **5.3×** |
+| The same with 3 indexes | 142 ms | 32 ms | **4.4×** |
+| 1,000 concurrent `add()` | 67 ms | 14 ms | **4.7×** |
+| Add 1,000 encrypted documents | 89 ms | 25 ms | **3.5×** |
+| Indexed range, about 2,000 documents | 56 ms | 21 ms | **2.7×** |
+| Read all | 119 ms | 45 ms | **2.6×** |
+| Query without an index, `sort` and `limit: 20` | 122 ms | 48 ms | **2.5×** |
+| Aggregation, `$match` and `$group` | 124 ms | 50 ms | **2.5×** |
+| Query without an index, 50% match | 125 ms | 55 ms | **2.3×** |
+| Create a B-tree index | 129 ms | 59 ms | **2.2×** |
+| Update 100 documents next to each other, `batchUpdate()` | 10 ms | 4.9 ms | **2.0×** |
+| 1,000 concurrent `get()`, uncached | 34 ms | 19 ms | **1.8×** |
+| 300 `get()`, one after the other, uncached | 43 ms | 55 ms | **0.8×** |
+| 50 indexed lookups of about 20 documents | 40 ms | 52 ms | **0.8×** |
+| 200 `update()`, one after the other | 127 ms | 200 ms | **0.6×** |
+| Add 100 documents with random ids, `batchAdd()` | 12 ms | 24 ms | **0.5×** |
+| Update 100 scattered documents, `batchUpdate()` | 12 ms | 24 ms | **0.5×** |
+| 300 `add()`, one after the other | 92 ms | 311 ms | **0.3×** |
 
 **Why the Gap? It's the Serializer.** LacertaDB uses [TurboSerial](https://www.npmjs.com/package/@pixagram/turboserial).
 
@@ -374,7 +400,7 @@ const lacerta = new LacertaDB({
 | Method | Parameters | Returns | Description |
 |--------|------------|---------|-------------|
 | `getDatabase` | `name`, `options?` | `Promise<Database>` | Get or create a database |
-| `getSecureDatabase` | `name`, `pin`, `salt?`, `config?` | `Promise<Database>` | Get or create an encrypted database |
+| `getSecureDatabase` | `name`, `pin`, `salt?`, `config?`, `options?` | `Promise<Database>` | Get or create an encrypted database. The options are those of `getDatabase()` |
 | `dropDatabase` | `name` | `Promise<void>` | Permanently delete a database and all its data |
 | `listDatabases` | — | `Promise<string[]>` | Names of the databases of this origin |
 | `createBackup` | `password?` | `Promise<string>` | Export all databases as a base64 string |
@@ -397,8 +423,9 @@ Each database manages its own collections, encryption, settings, and QuickStore.
 
 | Method | Parameters | Returns | Description |
 |--------|------------|---------|-------------|
-| `createCollection` | `name` | `Promise<Collection>` | Create a collection, or open an existing one (throws if something in this tab has already asked for it) |
+| `createCollection` | `name`, `{ packed? }` | `Promise<Collection>` | Create a collection, or open an existing one (throws if something in this tab has already asked for it) |
 | `getCollection` | `name` | `Promise<Collection>` | Get existing collection (auto-initializes) |
+| `ensureCollection` | `name`, `{ packed? }` | `Collection` | Get a collection at once, whether it exists or not. The first operation opens it |
 | `dropCollection` | `name` | `Promise<void>` | Delete a collection with its documents and indexes |
 | `listCollections` | — | `string[]` | List collection names |
 
@@ -410,6 +437,38 @@ console.log(db.listCollections()); // ['users', 'posts']
 
 await db.dropCollection('posts');
 ```
+
+To have the collections of your app created together when the database is opened, name them in the options: `lacerta.getDatabase('app', { collections: ['users', { name: 'events', packed: true }] })`.
+
+</details>
+
+<details>
+<summary><strong>Packed Collections</strong></summary>
+
+IndexedDB takes longer for a request than for the data in it. A packed collection therefore stores many documents in each record, up to 24 KB of them. Larger ones get a record of their own.
+
+- **Faster:** what goes through a large part of the collection, and batches of documents whose ids are next to each other, such as new ones with generated ids.
+- **Slower:** what concerns a single document, and reads or writes of some hundred documents that are scattered over a large collection. Adding documents one after the other takes about 3 times as long, the rest up to about 2.5 times. Random ids of your own, such as UUIDs, are therefore a poor fit for a large collection that you keep adding to.
+
+See [Performance](#performance) for numbers. Packing is meant for collections of thousands of small documents that are added in the order of their ids, in batches, and read by queries that find many of them. With documents of more than 10 KB there is little to gain.
+
+```javascript
+const events = await db.createCollection('events', { packed: true });
+console.log(events.packed); // true
+```
+
+Everything else works as in any other collection: ids, indexes, encryption, compression, attachments and events.
+
+- **An existing collection** is packed when you ask for it in one of three ways: `ensureCollection('events', { packed: true })` at any time, `createCollection('events', { packed: true })` before anything else in this tab has asked for the collection, or the `collections` option of the `getDatabase()` or `getSecureDatabase()` call that opens the database. That option has no effect if the database is already open in this tab.
+- **Its documents are moved** in one transaction, together with those of other collections you ask for at the same time. Its indexes are built again at the next start. If moving fails, there is a warning in the console, the documents stay where they were, and the next start that asks for it tries again.
+- **Moving takes space**, about twice as much as the collection has already. Don't do it when the browser's quota or the disk is nearly full: Chrome can keep the space of an attempt that has failed, and then nothing can be written or deleted until there is more.
+- **Tabs with version 0.14 or before** never give up their connection, which moving documents or creating a collection needs. In the tab that has tried it, operations fail with `DATABASE_OPEN_BLOCKED` after 5 seconds until the old tab is closed, and `ensureCollection()` leaves a warning in the console. Other tabs get no error, their operations wait.
+- **There is no way back.** A packed collection stays packed, also when you open it without the option or drop it and create it again.
+- **Older versions** cannot read it. 0.17 refuses to with `UNSUPPORTED_STORAGE`, unless the collection is still empty. 0.16 and before see an empty collection. What they add to it is taken over the next time this version opens it, **and replaces a packed document with the same id**. An app that creates its default documents when it finds a collection empty would overwrite the real ones, so have older tabs closed or reloaded before you pack.
+  - A tab with 0.16 that uses the collection while it is being packed can't read or write it any more, except for what it has in its cache, until it is reloaded.
+  - If 0.16 clears the collection, its documents stay. If it drops the collection, they stay as well, but it is no longer listed or backed up until you call `createCollection()` or `ensureCollection()`.
+  - If you delete the database while a tab with 0.16 is open, that tab may create it again, and collections that were packed are packed in the new one, too.
+- **Backups** do not say which collections were packed. Declare them before you restore one into an empty database.
 
 </details>
 
@@ -1244,9 +1303,11 @@ try {
 | `DATABASE_OPEN_FAILED` | Failed to open IndexedDB connection | Browser may be in private mode or storage disabled |
 | `PACK_FAILED` | Document serialization/compression/encryption failed | Check data types, cycles and encryption state |
 | `UNPACK_FAILED` | A stored document is unreadable | Encrypted document in a database that was opened without a PIN |
+| `DATABASE_OPEN_BLOCKED` | Another tab does not give up its connection, which creating or packing a collection needs | A tab with version 0.14 or before is open: have it closed or reloaded |
 | `DATABASE_CLOSED` | The database was closed, or deleted in another tab | Get it again with `getDatabase()` |
+| `INVALID_NAME` | A collection can't have this name | It ends in the characters that mark packed collections: a null character and `packed` |
 | `INVALID_INDEX` | The options of an index contradict each other | `hashed` is for `btree` and `hash` indexes only |
-| `UNSUPPORTED_STORAGE` | A later version of LacertaDB has stored this collection in another way | Update LacertaDB |
+| `UNSUPPORTED_STORAGE` | In 0.17 only: the collection was packed by a later version | Update LacertaDB |
 | `MIGRATION_FAILED` | Some documents could not be migrated | The message names one and says why; the version stays, so the migration can run again |
 | `IMPORT_PARSE_FAILED` | Import data could not be parsed | Corrupted or incompatible backup data |
 | `INVALID_FORMAT` | Unsupported export format | Use `'json'` or `'encrypted'` |

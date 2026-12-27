@@ -19,7 +19,7 @@ export function makeDocs(n, seed = 1) {
     return out;
 }
 const median = a => { a = a.slice().sort((x, y) => x - y); return a[a.length >> 1]; };
-export async function run(L, { N = 10000, reps = 5, only = null } = {}) {
+export async function run(L, { N = 10000, reps = 5, only = null, packed = false } = {}) {
     const res = {};
     const lacerta = new L.LacertaDB();
     const want = n => !only || only.some(o => n.includes(o));
@@ -33,10 +33,11 @@ export async function run(L, { N = 10000, reps = 5, only = null } = {}) {
     const small = makeDocs(2000, 7);
     for (const n of await lacerta.listDatabases()) await lacerta.dropDatabase(n);
 
-    let db = await lacerta.getDatabase('bench', { collections: ['posts', 'plain'] });
+    const declare = name => (packed ? { name, packed } : name); // versions before 0.18 only know names
+    let db = await lacerta.getDatabase('bench', { collections: [declare('posts')] });
     let posts = await db.getCollection('posts');
     let c = 0;
-    const fresh = async (idx) => { const col = await db.createCollection('t' + (c++)); await col.init(); if (idx) for (const [f, t] of idx) await col.createIndex(f, { type: t }); return col; };
+    const fresh = async (idx) => { const col = await db.createCollection('t' + (c++), { packed }); await col.init(); if (idx) for (const [f, t] of idx) await col.createIndex(f, { type: t }); return col; };
     const IDX = [['created', 'btree'], ['author', 'hash'], ['title', 'text']];
 
     await time('batchAdd 2000 docs', (i, col) => col.batchAdd(small), { before: () => fresh() });
@@ -71,6 +72,10 @@ export async function run(L, { N = 10000, reps = 5, only = null } = {}) {
 
     await time('update x200 sequential', async i => { for (let j = 0; j < 200; j++) await posts.update(ids[j], { votes_count: j + i }); });
     await time('batchUpdate 100 of 10k', i => posts.batchUpdate(ids.slice(100, 200).map(id => ({ id, data: { payout: i } }))));
+    const stride = Math.floor(ids.length / 100), scattered = i => Array.from({ length: 100 }, (_, j) => ids[j * stride + i]);
+    await time('batchUpdate 100 of 10k, scattered', i => posts.batchUpdate(scattered(i).map(id => ({ id, data: { payout: i } }))));
+    await time('batchDelete 100 of 10k, scattered', i => posts.batchDelete(scattered(i + 10)));
+    await time('batchAdd 100, random ids', i => posts.batchAdd(small.slice(i * 100, i * 100 + 100).map(d => ({ ...d, _id: ids[(r() * ids.length) | 0] + 'x' + i + r() }))));
     await time('batchDelete 100 of 10k', i => posts.batchDelete(ids.slice(1000 + i * 100, 1100 + i * 100)));
 
     await time('reopen, 4 indexes ready', async () => {
@@ -78,7 +83,7 @@ export async function run(L, { N = 10000, reps = 5, only = null } = {}) {
     }, { before: async () => { await db.close(); } });
 
     if (want('encrypted')) {
-        const sdb = await lacerta.getSecureDatabase('sec', '1234', null, { iterations: 1000 }, { collections: ['s'] });
+        const sdb = await lacerta.getSecureDatabase('sec', '1234', null, { iterations: 1000 }, { collections: [declare('s')] });
         const s = await sdb.getCollection('s');
         await time('encrypted batchAdd 1000', () => s.batchAdd(small.slice(0, 1000)));
         await time('encrypted getAll 1000+', () => s.getAll(), {});

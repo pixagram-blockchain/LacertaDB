@@ -1,6 +1,7 @@
 <!doctype html>
 <!-- Benchmarks of dist/browser.min.js in this browser: npm run build, then serve the repository
-     (python3 -m http.server) and open /bench/. ?library=<url> measures another build, ?only=index,sort some workloads.
+     (python3 -m http.server) and open /bench/. ?library=<url> measures another build, ?only=index,sort some workloads,
+     ?packed packed collections.
      Uses the databases "bench" and "sec" of its origin and DELETES every LacertaDB database there. -->
 <meta charset="utf-8">
 <title>LacertaDB benchmarks</title>
@@ -14,7 +15,7 @@
     button.onclick = async () => {
         button.disabled = true; button.textContent = 'Running…';
         await import(params.get('library') || '../dist/browser.min.js');
-        const results = await run(window.LACERTA, { only: params.get('only') ? params.get('only').split(',') : null });
+        const results = await run(window.LACERTA, { only: params.get('only') ? params.get('only').split(',') : null, packed: params.has('packed') });
         for (const [name, value] of Object.entries(results)) {
             const row = document.querySelector('table').insertRow();
             row.insertCell().textContent = name; row.insertCell().textContent = name.startsWith('_') ? value : `${value} ms`;
