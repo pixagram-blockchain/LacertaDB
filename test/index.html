@@ -1,0 +1,25 @@
+<!doctype html>
+<!-- Runs the test suite in this browser on dist/browser.min.js: npm run build, then serve the repository
+     (python3 -m http.server) and open /test/. ?only=index runs the tests with "index" in their name. -->
+<meta charset="utf-8">
+<title>LacertaDB tests</title>
+<style>body { font: 14px/1.5 system-ui, sans-serif; margin: 2rem } pre { white-space: pre-wrap } .bad { color: #b00020 }</style>
+<h1>LacertaDB tests</h1>
+<p id="summary">Running…</p>
+<pre id="log"></pre>
+<script type="module">
+    import { runSuite } from './suite.js';
+    const params = new URLSearchParams(location.search), log = document.getElementById('log');
+    await import(params.get('library') || '../dist/browser.min.js');
+    const results = await runSuite(window.LACERTA, {
+        only: params.get('only'),
+        fixture: async name => { const r = await fetch(`./fixtures/${name}`); return r.ok ? r.json() : null; },
+        report: r => {
+            const line = document.createElement('div'); if (!r.ok) line.className = 'bad';
+            line.textContent = `${r.ok ? (r.note ? '-' : '✓') : '✗'} ${r.name} (${r.ms} ms)${r.note ? ` — ${r.note}` : ''}${r.error ? `\n    ${r.error}` : ''}`; log.append(line);
+        }
+    });
+    const failed = results.filter(r => !r.ok).length;
+    document.getElementById('summary').textContent = `${results.length - failed} passed, ${failed} failed`;
+    window.testResults = results;
+</script>

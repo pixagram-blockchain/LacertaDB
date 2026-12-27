@@ -978,7 +978,9 @@ console.log('Documents in "users":', docs);</textarea>
     window.addEventListener('DOMContentLoaded', async () => {
         try {
             let LDB;
-            if (window.LacertaDB) {
+            if (window.LACERTA) {
+                LDB = window.LACERTA.LacertaDB;
+            } else if (window.LacertaDB) {
                 LDB = window.LacertaDB;
             } else if (window.lacerta && window.lacerta.LacertaDB) {
                 // Fallback for older bundle structure
@@ -987,7 +989,7 @@ console.log('Documents in "users":', docs);</textarea>
 
             if (LDB) {
                 db = new LDB();
-                console.log('LacertaDB v4 Initialized Successfully');
+                console.log('LacertaDB initialized');
                 await updateDashboard();
             } else {
                 showNotification('Failed to load LacertaDB module. Make sure browser.min.js is loaded.', 'error');
@@ -1023,7 +1025,7 @@ console.log('Documents in "users":', docs);</textarea>
     async function updateDashboard() {
         if (!db) return;
         try {
-            const databases = db.listDatabases();
+            const databases = await db.listDatabases();
             document.getElementById('stat-databases').textContent = databases.length;
 
             let totalCollections = 0, totalDocuments = 0, totalSize = 0;
@@ -1049,7 +1051,7 @@ console.log('Documents in "users":', docs);</textarea>
 
     async function updateDatabaseSelects() {
         if (!db) return;
-        const databases = db.listDatabases();
+        const databases = await db.listDatabases();
         const selects = [
             'doc-database', 'query-database', 'coll-database',
             'backup-database', 'settings-database'
@@ -1122,7 +1124,7 @@ console.log('Documents in "users":', docs);</textarea>
         const tableBody = document.getElementById('collections-table-body');
         tableBody.innerHTML = '';
 
-        const databases = db.listDatabases();
+        const databases = await db.listDatabases();
         if (databases.length === 0) {
             tableBody.innerHTML = '<tr><td colspan="5" style="text-align: center;">No databases found.</td></tr>';
             return;
@@ -1501,7 +1503,7 @@ console.log('Documents in "users":', docs);</textarea>
             { text: 'Cancel', class: 'btn-secondary' },
             { text: 'DELETE EVERYTHING', class: 'btn-danger', onClick: async () => {
                     try {
-                        const databases = db.listDatabases();
+                        const databases = await db.listDatabases();
                         for (const dbName of databases) {
                             await db.dropDatabase(dbName);
                         }

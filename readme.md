@@ -2,7 +2,7 @@
   <img src="https://raw.githubusercontent.com/pixagram-blockchain/LacertaDB/main/logo.webp?raw=true" alt="LacertaDB Logo" width="800"/>
 </p>
 
-<h1 align="center">LacertaDB 0.15.0</h1>
+<h1 align="center">LacertaDB 0.17.0</h1>
 
 <p align="center">
   <strong>A high-performance, browser-native document database with encryption, indexing, and MongoDB-like queries.</strong>
@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-0.9.2-blue.svg" alt="Version"/>
+  <img src="https://img.shields.io/badge/version-0.17.0-blue.svg" alt="Version"/>
   <img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License"/>
   <img src="https://img.shields.io/badge/platform-browser-orange.svg" alt="Browser Only"/>
   <img src="https://img.shields.io/badge/encryption-AES--GCM--256-red.svg" alt="Encryption"/>
@@ -27,11 +27,11 @@
 
 > *"Store your data like a lizard stores heat — efficiently, locally, and securely."*
 
-LacertaDB is a **browser-native** document database built for Web3 applications, offline-first PWAs, and any browser application requiring robust local storage with encryption. It combines IndexedDB, OPFS, and localStorage into a unified API with MongoDB-style queries, four index types, and military-grade encryption via the Web Crypto API.
+LacertaDB is a **browser-native** document database built for Web3 applications, offline-first PWAs, and any browser application requiring robust local storage with encryption. It combines IndexedDB and OPFS into a unified API with MongoDB-style queries, four index types, and military-grade encryption via the Web Crypto API.
 
 **Dependencies:** [@pixagram/turboserial](https://www.npmjs.com/package/@pixagram/turboserial) (binary serialization) and [@pixagram/turbobase64](https://www.npmjs.com/package/@pixagram/turbobase64) (base64 encoding) — both installed automatically.
 
-> +"NEW! NO LONGER USE: `deduplication`, `shareArrayBuffers`, `detectCircular`, `allowFunction`, `serializeFunctions`, `preservePropertyDescriptors`. It's safer and faster but you can no longer store sharedArrayBuffers, CircularReferences, Functions and PropertyDescriptors (except if you modify the TurboSerial 0.1.9 configuration on purpose not to be safe.)
+> **What documents can hold:** trees of objects, arrays, strings, numbers, booleans, `null`, `undefined`, `BigInt`, `Date`, `RegExp`, `Map`, `Set`, typed arrays and `ArrayBuffer`. Circular references, shared references, functions and property descriptors are left out by default. If you need one of them, turn it on in the TurboSerial configuration, for example `new LacertaDB({ turboSerial: { deduplication: true } })` for cycles. These options only decide how data is written: everything that was stored before stays readable.
 
 ---
 
@@ -49,7 +49,7 @@ LacertaDB is a **browser-native** document database built for Web3 applications,
 | [Indexing](#indexing) | B-Tree, Hash, Text, Geo indexes |
 | [Encryption](#encryption) | AES-GCM-256 + Master Key Wrapping |
 | [Caching](#caching) | LRU, LFU, TTL strategies |
-| [QuickStore](#quickstore) | Fast localStorage key-value access |
+| [QuickStore](#quickstore) | Synchronous key-value access |
 | [Binary Attachments](#binary-attachments) | File storage via OPFS |
 | [Migrations](#migrations) | Schema version management |
 | [Performance](#performance-monitoring) | Metrics and optimization |
@@ -67,9 +67,9 @@ LacertaDB is a **browser-native** document database built for Web3 applications,
 <td width="50%">
 
 ### Storage
-- **IndexedDB** backend with connection pooling and retry logic
+- **IndexedDB** backend: one connection per database, concurrent operations share transactions
 - **OPFS** (Origin Private File System) for binary attachments
-- **localStorage** QuickStore for synchronous fast-access data
+- **QuickStore** for synchronous access to small data, kept in memory and persisted to IndexedDB
 - Automatic space management with configurable limits
 - Batch operations with atomic transactions
 
@@ -95,7 +95,7 @@ LacertaDB is a **browser-native** document database built for Web3 applications,
 - **B-Tree** indexes for range queries and sorting
 - **Hash** indexes for O(1) exact-match lookups
 - **Full-text search** with CJK support via `Intl.Segmenter`
-- **Geospatial queries** with QuadTree-backed `$near` and `$within`
+- **Geospatial queries** with grid-backed `$near` and `$within`
 </td>
 </tr>
 </table>
@@ -110,6 +110,35 @@ LacertaDB is a **browser-native** document database built for Web3 applications,
 | **Query** | 124 ms | 399 ms | **3.2×** |
 | **Bulk Update** | 101 ms | 2,708 ms | **26.8×** |
 | **Delete All** | 239 ms | 2,573 ms | **10.8×** |
+
+#### 0.17.0 compared with 0.16.0
+
+Median times in Chrome 159 on a virtual machine with 4 cores, with 10,000 documents of about 750 bytes stored on disk. Run them in your browser with `bench/index.html`.
+
+| Operation | 0.16.0 | 0.17.0 | Speedup |
+|-----------|-------:|-------:|--------:|
+| Update 100 documents, `batchUpdate()` | 134 ms | 12 ms | **11×** |
+| Delete 100 documents, `batchDelete()` | 135 ms | 15 ms | **8.7×** |
+| 1,000 concurrent `add()` | 352 ms | 72 ms | **4.9×** |
+| 200 `update()`, one after the other | 203 ms | 116 ms | **1.7×** |
+| Add 2,000 documents, `batchAdd()` | 152 ms | 138 ms | **1.1×** |
+| The same with 3 indexes | 148 ms | 152 ms | **1.0×** |
+| 1,000 concurrent `get()`, uncached | 71 ms | 34 ms | **2.1×** |
+| 300 `get()`, one after the other, uncached | 64 ms | 41 ms | **1.6×** |
+| Read all | 161 ms | 118 ms | **1.4×** |
+| Query without an index, 50% match | 246 ms | 123 ms | **2.0×** |
+| Query without an index, `sort` and `limit: 20` | 226 ms | 122 ms | **1.8×** |
+| Indexed range, about 2,000 documents | 85 ms | 60 ms | **1.4×** |
+| Indexed range, `sort` and `limit: 20` | 285 ms | 1.9 ms | **150×** |
+| 50 indexed lookups of about 20 documents | 57 ms | 41 ms | **1.4×** |
+| Text search | 5.3 ms | 5.0 ms | **1.1×** |
+| Aggregation, `$match` and `$group` | 285 ms | 125 ms | **2.3×** |
+| Create a B-tree index | 259 ms | 137 ms | **1.9×** |
+| Create a text index | 244 ms | 158 ms | **1.5×** |
+| Add 1,000 encrypted documents | 84 ms | 94 ms | **0.9×** |
+| Read 5,000 encrypted documents | 158 ms | 98 ms | **1.6×** |
+| Add 1,000 compressed documents | 163 ms | 134 ms | **1.2×** |
+| Read 3,000 compressed documents | 402 ms | 147 ms | **2.7×** |
 
 **Why the Gap? It's the Serializer.** LacertaDB uses [TurboSerial](https://www.npmjs.com/package/@pixagram/turboserial).
 
@@ -159,7 +188,9 @@ npm install
 npm run build
 ```
 
-> **Note:** The build script uses `NODE_OPTIONS=--openssl-legacy-provider` for compatibility with Webpack 4. Node.js >= 0.8.0 is required for building, but the output runs exclusively in browsers.
+This writes `dist/browser.min.js`, which defines `window.LACERTA`, and `dist/index.min.js`, an ES module that includes both dependencies. Node.js 18 or later is required for building; the output runs in browsers.
+
+`npm test` runs the test suite in Node on [fake-indexeddb](https://www.npmjs.com/package/fake-indexeddb). To run it in a browser on the real thing, serve the repository and open `/test/`.
 
 ---
 
@@ -267,17 +298,17 @@ LacertaDB follows a **layered architecture** where each component encapsulates c
 │  │  │  │  B-Tree      │ │  LRU / LFU   │ │  before/after│     │  │  │
 │  │  │  │  Hash        │ │  TTL / None  │ │  CRUD hooks  │     │  │  │
 │  │  │  │  Text        │ │              │ │              │     │  │  │
-│  │  │  │  Geo(Quad)   │ │              │ │              │     │  │  │
+│  │  │  │  Geo         │ │              │ │              │     │  │  │
 │  │  │  └──────────────┘ └──────────────┘ └──────────────┘     │  │  │
 │  │  └──────────────────────────────────────────────────────────┘  │  │
 │  │  ┌──────────────┐ ┌────────────────────┐ ┌─────────────────┐  │  │
 │  │  │  QuickStore   │ │SecureDatabaseEncr. │ │MigrationManager │  │  │
-│  │  │  (localStorage)│ │ (Master Key Wrap) │ │ (versioned)     │  │  │
+│  │  │  (in memory)  │ │ (Master Key Wrap) │ │ (versioned)     │  │  │
 │  │  └──────────────┘ └────────────────────┘ └─────────────────┘  │  │
 │  └────────────────────────────────────────────────────────────────┘  │
 │  ┌──────────────────────────────────────────────────────────────────┐│
 │  │                    Shared Infrastructure                          ││
-│  │  ConnectionPool │ AsyncMutex │ QueryEngine │ AggregationPipeline ││
+│  │  DocumentStore  │ QueryEngine │ AggregationPipeline              ││
 │  │  Compression    │ Serializer │ Base64      │ OPFS Utility        ││
 │  └──────────────────────────────────────────────────────────────────┘│
 └──────────────────────────────────────────────────────────────────────┘
@@ -288,12 +319,12 @@ LacertaDB follows a **layered architecture** where each component encapsulates c
 | Component | Responsibility | Storage Backend |
 |-----------|---------------|-----------------|
 | `LacertaDB` | Top-level manager, backup/restore, database lifecycle | Memory |
-| `Database` | Collection manager, encryption, settings, QuickStore | localStorage |
+| `Database` | Collection manager, encryption, settings, QuickStore | IndexedDB (`__meta` store) |
 | `Collection` | CRUD, queries, indexes, caching, events | IndexedDB |
 | `Document` | Data container, serialize/compress/encrypt pipeline | IndexedDB |
-| `QuickStore` | Synchronous fast key-value access | localStorage |
+| `QuickStore` | Synchronous fast key-value access | Memory, persisted to IndexedDB |
 | `OPFSUtility` | Binary file attachments | OPFS |
-| `SecureDatabaseEncryption` | Master key wrapping, PBKDF2, AES-GCM, HMAC | localStorage (metadata) |
+| `SecureDatabaseEncryption` | Master key wrapping, PBKDF2, AES-GCM, HMAC | IndexedDB (metadata), copy in localStorage |
 
 ### Data Flow
 
@@ -309,10 +340,21 @@ Read Path:
 
 | Stage | Technology | Optional | Default |
 |-------|------------|----------|---------|
-| Serialize | TurboSerial (CBOR-like binary) | No | Always |
-| Compress | CompressionStream (deflate) with magic byte | Yes | On |
+| Serialize | TurboSerial (binary) | No | Always |
+| Compress | CompressionStream (deflate) with magic byte | Yes | Off |
 | Encrypt | AES-GCM-256 + HMAC-SHA-256 | Yes | Off |
 | Store | IndexedDB (documents) / OPFS (attachments) | No | Always |
+
+---
+
+### How Writes and Reads Are Carried Out
+
+- **Reads** issued in the same tick, such as `Promise.all(ids.map(id => posts.get(id)))`, go into one IndexedDB transaction.
+- **Writes** issued while another one is being committed go into the next transaction together. Every operation still succeeds or fails on its own.
+- **Updates** read, merge and write a document inside one transaction, so concurrent updates of a document, also from another tab, all take effect. Compressed and encrypted documents take more than one transaction; they are only replaced if nobody else changed them in the meantime.
+- **Indexes** change when a write has been committed and are saved to IndexedDB a few seconds later. If the browser or the tab dies before that, the next start notices and rebuilds them from the documents in the background.
+- **Closing and dropping:** `db.close()`, `collection.destroy()` and `db.dropCollection()` wait for the operations that were called before them. Operations called after `close()` fail with `DATABASE_CLOSED`; after the other two they run on the collection as it is then.
+- **Several tabs:** each tab keeps its own indexes and caches in memory. A document that was written in another tab is found by `get()` of an uncached document, by `getAll()` and by queries without an index, but conditions on an indexed field do not find it until this tab is reopened, except in queries with `sort` and `limit` on that field. What a query does find is always checked against the filter. After several tabs have written to a collection, the next start rebuilds its indexes. A database that is deleted in one tab is closed in the others: their operations fail with `DATABASE_CLOSED`.
 
 ---
 
@@ -323,7 +365,10 @@ Read Path:
 The top-level class manages databases and provides global operations.
 
 ```javascript
-const lacerta = new LacertaDB();
+const lacerta = new LacertaDB({
+  cloneResults: true,   // default: reads return copies; false returns the cached objects, which you must not change
+  turboSerial: {}       // options of TurboSerial, see above
+});
 ```
 
 | Method | Parameters | Returns | Description |
@@ -331,11 +376,11 @@ const lacerta = new LacertaDB();
 | `getDatabase` | `name`, `options?` | `Promise<Database>` | Get or create a database |
 | `getSecureDatabase` | `name`, `pin`, `salt?`, `config?` | `Promise<Database>` | Get or create an encrypted database |
 | `dropDatabase` | `name` | `Promise<void>` | Permanently delete a database and all its data |
-| `listDatabases` | — | `string[]` | List all database names found in localStorage |
+| `listDatabases` | — | `Promise<string[]>` | Names of the databases of this origin |
 | `createBackup` | `password?` | `Promise<string>` | Export all databases as a base64 string |
 | `restoreBackup` | `data`, `password?` | `Promise<Object>` | Import backup data, returns `{ databases, collections, documents }` |
-| `close` | — | `void` | Close all IndexedDB connections |
-| `destroy` | — | `void` | Destroy all database instances and close connections |
+| `close` | — | `Promise<void>` | Write what is pending and close all databases |
+| `destroy` | — | `Promise<void>` | Same as `close()`; never deletes data |
 
 | Property | Type | Description |
 |----------|------|-------------|
@@ -352,9 +397,9 @@ Each database manages its own collections, encryption, settings, and QuickStore.
 
 | Method | Parameters | Returns | Description |
 |--------|------------|---------|-------------|
-| `createCollection` | `name` | `Promise<Collection>` | Create a new collection (throws if exists) |
+| `createCollection` | `name` | `Promise<Collection>` | Create a collection, or open an existing one (throws if something in this tab has already asked for it) |
 | `getCollection` | `name` | `Promise<Collection>` | Get existing collection (auto-initializes) |
-| `dropCollection` | `name` | `Promise<void>` | Delete collection and its IndexedDB store |
+| `dropCollection` | `name` | `Promise<void>` | Delete a collection with its documents and indexes |
 | `listCollections` | — | `string[]` | List collection names |
 
 ```javascript
@@ -396,11 +441,13 @@ const key = await db.getPrivateKey('eth-wallet', 'user@example.com');
 | Method | Parameters | Returns | Description |
 |--------|------------|---------|-------------|
 | `getStats` | — | `Object` | Returns `{ name, totalSizeKB, totalDocuments, collections[] }` |
-| `updateSettings` | `settings` | `void` | Update `{ sizeLimitKB, bufferLimitKB, freeSpaceEvery }` |
+| `updateSettings` | `settings` | `Promise<void>` | Update `{ sizeLimitKB, bufferLimitKB, freeSpaceEvery }` |
 | `export` | `format?`, `password?` | `Promise<string>` | Export as `'json'` or `'encrypted'` (base64 string) |
 | `import` | `data`, `format?`, `password?` | `Promise<Object>` | Import data, returns `{ collections, documents }` |
 | `clearAll` | — | `Promise<void>` | Clear all collections and reset metadata |
-| `destroy` | — | `void` | Destroy database instance and release resources |
+| `flush` | — | `Promise<void>` | Write pending metadata, index data and QuickStore now |
+| `close` | — | `Promise<void>` | Flush and close the database |
+| `destroy` | — | `Promise<void>` | Same as `close()`; never deletes data |
 
 </details>
 
@@ -414,7 +461,7 @@ const key = await db.getPrivateKey('eth-wallet', 'user@example.com');
 | `encryption` | `SecureDatabaseEncryption \| null` | Encryption utility (null if unencrypted) |
 | `metadata` | `DatabaseMetadata` | Size and document counts |
 | `settings` | `Settings` | Configuration (size limits, cleanup interval) |
-| `quickStore` | `QuickStore` | Fast localStorage access |
+| `quickStore` | `QuickStore` | Synchronous access to small data |
 | `performanceMonitor` | `PerformanceMonitor` | Metrics collector |
 | `collections` | `Map<string, Collection>` | Loaded collections |
 
@@ -435,6 +482,7 @@ Collections are the primary interface for storing, querying, and managing docume
 | `get` | `docId`, `options?` | `Promise<Object>` | Get document by ID |
 | `getAll` | `options?` | `Promise<Array>` | Get all documents |
 | `update` | `docId`, `updates`, `options?` | `Promise<string>` | Merge updates into document |
+| `upsert` | `docId`, `data`, `options?` | `Promise<string>` | Update the document, or add it if there is none |
 | `delete` | `docId`, `options?` | `Promise<void>` | Delete a document |
 
 **`add` Options:**
@@ -442,7 +490,7 @@ Collections are the primary interface for storing, querying, and managing docume
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `id` | `string` | auto-generated | Custom document ID |
-| `compressed` | `boolean` | `true` | Enable deflate compression |
+| `compressed` | `boolean` | `false` | Enable deflate compression. Saves space for documents of several KB, costs time |
 | `permanent` | `boolean` | `false` | Protect from automatic cleanup |
 | `encrypted` | `boolean` | `false` | Requires database-level encryption |
 | `attachments` | `Array<File\|Blob\|Object>` | `[]` | Binary attachments stored via OPFS |
@@ -484,11 +532,11 @@ await users.delete('user_alice', { force: true });
 
 | Method | Parameters | Returns | Description |
 |--------|------------|---------|-------------|
-| `batchAdd` | `documents[]`, `options?` | `Promise<Array>` | Add multiple documents atomically |
+| `batchAdd` | `documents[]`, `options?` | `Promise<Array>` | Add multiple documents in one transaction |
 | `batchUpdate` | `updates[]`, `options?` | `Promise<Array>` | Update multiple documents |
 | `batchDelete` | `items[]` | `Promise<Array>` | Delete multiple documents |
 
-Each method returns an array of `{ success: boolean, id: string, error?: string }`.
+Each method returns an array of `{ success: boolean, id: string, error?: string }`. A document that is refused, for example because its id is taken, does not keep the others from being written. The array of `batchAdd` is in the order of the documents; those of the other two begin with the documents that were written.
 
 ```javascript
 // Batch add — all documents in a single IndexedDB transaction
@@ -542,7 +590,7 @@ const results = await collection.query(
 );
 ```
 
-> **Index hint:** If a filter field matches an existing index, LacertaDB automatically uses it instead of scanning all documents.
+> **Index hint:** If a filter field matches an existing index, LacertaDB automatically uses it instead of scanning all documents. Several indexes are combined. With `limit`, a B-tree index on the only `sort` field delivers the documents in order, so only those that are needed are read.
 
 </details>
 
@@ -552,7 +600,7 @@ const results = await collection.query(
 | Method | Parameters | Returns | Description |
 |--------|------------|---------|-------------|
 | `createIndex` | `fieldPath`, `options?` | `Promise<string>` | Create an index, returns its name |
-| `dropIndex` | `indexName` | `void` | Remove an index |
+| `dropIndex` | `indexName` | `Promise<void>` | Remove an index |
 | `getIndexes` | — | `Promise<Object>` | Get index stats (size, memory, type) |
 | `verifyIndexes` | — | `Promise<Object>` | Check index integrity, auto-rebuild if needed |
 
@@ -566,7 +614,7 @@ See the [Indexing](#indexing) section for full details and options.
 | Method | Parameters | Returns | Description |
 |--------|------------|---------|-------------|
 | `configureCacheStrategy` | `config` | `void` | Update cache type/size/TTL |
-| `clearCache` | — | `void` | Manually invalidate all cached queries |
+| `clearCache` | — | `void` | Forget all cached queries and documents |
 
 See the [Caching](#caching) section for strategies and configuration.
 
@@ -590,8 +638,7 @@ See the [Caching](#caching) section for strategies and configuration.
 | `afterUpdate` | `Document` | After successful update |
 | `beforeDelete` | `docId` | Before a document is deleted |
 | `afterDelete` | `docId` | After successful deletion |
-| `beforeGet` | `docId` | Before a document is retrieved |
-| `afterGet` | `Document` | After successful retrieval |
+| `afterGet` | `Document` | After a document was read from storage by `get()` or through an index |
 
 ```javascript
 // Audit logging
@@ -615,7 +662,8 @@ collection.on('beforeAdd', async (data) => {
 | Method | Parameters | Returns | Description |
 |--------|------------|---------|-------------|
 | `clear` | `options?` | `Promise<void>` | Clear documents (`{ force: true }` to include permanent) |
-| `destroy` | — | `void` | Release IndexedDB connection, clear timers and cache |
+| `flush` | — | `Promise<void>` | Write pending metadata and index data now |
+| `destroy` | — | `Promise<void>` | Flush, then clear timers and caches; never deletes data |
 
 </details>
 
@@ -670,15 +718,16 @@ LacertaDB supports **MongoDB-compatible** query operators. They can be used in `
 |----------|-------------|---------|
 | `$regex` | Regular expression match | `{ name: { $regex: '^Alice' } }` |
 | `$text` | Case-insensitive substring search | `{ bio: { $text: 'developer' } }` |
+| `$search` | Contains all words, with or without a text index | `{ bio: { $search: 'web developer' } }` |
 
 ### Geospatial
 
 | Operator | Description | Example |
 |----------|-------------|---------|
-| `$near` | Find points near coordinates | `{ location: { $near: { coordinates: { lat, lng }, maxDistance: 10 } } }` |
+| `$near` | Find points within `maxDistance` meters, nearest first | `{ location: { $near: { coordinates: { lat, lng }, maxDistance: 10000 } } }` |
 | `$within` | Find points within bounds | `{ location: { $within: { minLat, maxLat, minLng, maxLng } } }` |
 
-> **Geo queries require** a geo index on the field. See [Indexing](#indexing).
+> A geo index on the field makes these fast but is not required. See [Indexing](#indexing).
 
 <details>
 <summary><strong>Complex Query Examples</strong></summary>
@@ -755,6 +804,9 @@ const results = await collection.aggregate([
 | `$min` | Minimum value | `{ cheapest: { $min: '$price' } }` |
 | `$max` | Maximum value | `{ mostExpensive: { $max: '$price' } }` |
 | `$count` | Count of documents in group | `{ orderCount: { $count: 1 } }` |
+| `$first` / `$last` | Value of the first or last document | `{ latest: { $last: '$price' } }` |
+| `$push` | Array of all values | `{ prices: { $push: '$price' } }` |
+| `$addToSet` | Array of the distinct values | `{ cities: { $addToSet: '$city' } }` |
 
 <details>
 <summary><strong>Aggregation Examples</strong></summary>
@@ -809,10 +861,10 @@ Indexes dramatically improve query performance by avoiding full collection scans
 
 | Type | Complexity | Best For | Query Operators |
 |------|-----------|----------|-----------------|
-| `btree` | O(log N) | Range queries, sorting, equality | `$eq`, `$gt`, `$gte`, `$lt`, `$lte` |
+| `btree` | O(log N) | Range queries, sorting with a limit, equality | `$eq`, `$in`, `$gt`, `$gte`, `$lt`, `$lte` |
 | `hash` | O(1) | Exact match, `$in` lookups | `$eq`, `$in` |
 | `text` | O(tokens) | Full-text search (CJK-aware) | `$search` |
-| `geo` | O(log N) | Location queries (QuadTree) | `$near`, `$within` |
+| `geo` | O(cells) | Location queries (grid) | `$near`, `$within` |
 
 ### Creating Indexes
 
@@ -827,7 +879,7 @@ await collection.createIndex('userId', { type: 'hash' });
 // Text index — full-text search with Intl.Segmenter for CJK support
 await collection.createIndex('content', { type: 'text' });
 
-// Geo index — QuadTree-backed spatial queries
+// Geo index — fields that hold { lat, lng }
 await collection.createIndex('location', { type: 'geo' });
 
 // Sparse index — skip documents where field is null/undefined
@@ -844,11 +896,13 @@ await collection.createIndex('sensitiveField', { hashed: true });
 | `name` | `string` | `fieldPath` | Custom index name |
 | `type` | `'btree' \| 'hash' \| 'text' \| 'geo'` | `'btree'` | Index structure |
 | `unique` | `boolean` | `false` | Reject duplicate values |
-| `sparse` | `boolean` | `false` | Skip null/undefined fields |
-| `hashed` | `boolean` | `false` | SHA-256 hash values before indexing |
+| `sparse` | `boolean` | `false` | Kept for compatibility: `null` and `undefined` are never indexed |
+| `hashed` | `boolean` | `false` | Store SHA-256 hashes instead of the values. Finds exact matches only. For `btree` and `hash` indexes |
 | `collation` | `Object \| null` | `null` | Reserved for future locale-aware sorting |
 
 ### Index Management
+
+`createIndex()` resolves when the index has been built. Documents can be written meanwhile, and queries scan until it is ready. Indexes that are created together are built in one pass over the collection. `collection.indexesReady()` resolves when all indexes of a reopened collection are loaded.
 
 ```javascript
 // Get index statistics
@@ -857,7 +911,7 @@ const stats = await collection.getIndexes();
 
 // Verify integrity (auto-rebuilds if corrupted)
 const report = await collection.verifyIndexes();
-// { email: { healthy: true, issues: [], repaired: 0 } }
+// { email: { healthy: true, issues: [], requiresRebuild: false } }
 
 // Drop an index
 await collection.dropIndex('email');
@@ -874,7 +928,7 @@ const nearby = await places.query({
   coordinates: {
     $near: {
       coordinates: { lat: 47.3769, lng: 8.5417 },
-      maxDistance: 10 // kilometers (Haversine distance)
+      maxDistance: 10000 // meters (Haversine distance)
     }
   }
 });
@@ -949,6 +1003,8 @@ await secrets.add({
 await db.changePin('mySecretPin123', 'newStrongerPin!');
 ```
 
+> **Indexes are not encrypted.** An index stores the values of its field in IndexedDB, also in an encrypted database. Leave sensitive fields without an index, or use `hashed: true`, which stores SHA-256 hashes and finds exact matches only.
+
 ### Private Key Vault
 
 Store blockchain private keys, mnemonics, or other secrets with an additional authentication data layer:
@@ -977,7 +1033,7 @@ const longPin = SecureDatabaseEncryption.generateSecurePIN(12); // e.g., '483920
 
 ## Caching
 
-Each collection has an independent, configurable query cache that avoids redundant IndexedDB reads. The cache is automatically invalidated after any write operation (add, update, delete).
+Each collection has an independent, configurable query cache that avoids redundant IndexedDB reads. The cache is automatically invalidated after any write operation (add, update, delete). In addition, the 200 documents used last are kept for `get()`.
 
 ### Strategies
 
@@ -1008,7 +1064,7 @@ collection.clearCache();
 
 ## QuickStore
 
-QuickStore provides **synchronous** key-value access backed by localStorage, ideal for user preferences, session tokens, feature flags, and other small data that needs to be available immediately without `await`.
+QuickStore provides **synchronous** key-value access, ideal for user preferences, session tokens, feature flags, and other small data that needs to be available immediately without `await`.
 
 ```javascript
 const quick = db.quickStore;
@@ -1031,12 +1087,11 @@ quick.clear();             // remove all QuickStore data
 ```
 
 **Implementation details:**
-- Index is kept in memory (Set) to avoid parsing on every operation
-- Index is persisted to localStorage via `requestIdleCallback` (debounced)
-- `beforeunload` listener flushes pending index writes synchronously
-- Data is serialized via TurboSerial and base64-encoded
+- All data is kept in memory and persisted to IndexedDB as one record, a moment after a change
+- Pending changes are written when the page is hidden, by `db.flush()` and by `db.close()`. After that, changes throw `DATABASE_CLOSED`
+- `get()` and `getAll()` return the stored objects, not copies: call `update()` after changing one
 
-> **Capacity:** localStorage is typically limited to 5–10 MB. Use Collections (IndexedDB) for larger datasets.
+> **Capacity:** the whole store is written each time, so keep it to a few hundred KB. Use Collections for larger datasets.
 
 ---
 
@@ -1184,10 +1239,15 @@ try {
 | `COLLECTION_EXISTS` | Collection already exists | Use `getCollection` instead of `createCollection` |
 | `ENCRYPTION_NOT_INITIALIZED` | Document encryption requested without database encryption | Use `getSecureDatabase()` |
 | `PERMANENT_DOCUMENT_PROTECTION` | Cannot delete a permanent document | Pass `{ force: true }` to `delete()` |
-| `QUOTA_EXCEEDED` | localStorage storage limit reached | Clear QuickStore data or reduce usage |
-| `TRANSACTION_FAILED` | IndexedDB transaction failed after retries | Check for database corruption or concurrent access |
+| `UNIQUE_CONSTRAINT_VIOLATION` | A unique index already has the value | Another document has it, or two are written at once |
+| `TRANSACTION_FAILED` | IndexedDB refused a write | The id is taken (`originalError.name` is `ConstraintError`) or the storage is full (`QuotaExceededError`) |
 | `DATABASE_OPEN_FAILED` | Failed to open IndexedDB connection | Browser may be in private mode or storage disabled |
-| `PACK_FAILED` | Document serialization/compression/encryption failed | Check data types and encryption state |
+| `PACK_FAILED` | Document serialization/compression/encryption failed | Check data types, cycles and encryption state |
+| `UNPACK_FAILED` | A stored document is unreadable | Encrypted document in a database that was opened without a PIN |
+| `DATABASE_CLOSED` | The database was closed, or deleted in another tab | Get it again with `getDatabase()` |
+| `INVALID_INDEX` | The options of an index contradict each other | `hashed` is for `btree` and `hash` indexes only |
+| `UNSUPPORTED_STORAGE` | A later version of LacertaDB has stored this collection in another way | Update LacertaDB |
+| `MIGRATION_FAILED` | Some documents could not be migrated | The message names one and says why; the version stays, so the migration can run again |
 | `IMPORT_PARSE_FAILED` | Import data could not be parsed | Corrupted or incompatible backup data |
 | `INVALID_FORMAT` | Unsupported export format | Use `'json'` or `'encrypted'` |
 | `ATTACHMENT_SAVE_FAILED` | OPFS write failed | OPFS not supported or storage full |
@@ -1433,15 +1493,16 @@ import {
   Document,                 // Document container
 
   // Storage
-  QuickStore,               // Synchronous localStorage key-value store
+  QuickStore,               // Synchronous key-value store
   OPFSUtility,              // Binary attachment storage (OPFS)
   IndexedDBConnectionPool,  // Connection pooling for IndexedDB
 
   // Indexing
   IndexManager,             // Index lifecycle manager
-  BTreeIndex,               // B-Tree index implementation
+  BTreeIndex,               // Ordered index implementation
   TextIndex,                // Full-text inverted index
-  GeoIndex,                 // QuadTree-backed spatial index
+  GeoIndex,                 // Grid-backed spatial index
+  HashIndex,                // Hash index implementation
 
   // Caching
   CacheStrategy,            // Cache factory and wrapper
