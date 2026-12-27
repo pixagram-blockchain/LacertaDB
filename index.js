@@ -6321,6 +6321,14 @@ class Collection {
             { count: IndexManager.formerBlobRange(dbName, this.name) }
         ]));
 
+        // A later version can have stored the documents in a way of its own
+        if (collRecord && collRecord.storage !== undefined) {
+            throw new LacertaDBError(
+                `Collection '${this.name}' is stored as '${collRecord.storage}', which takes a newer version of LacertaDB`,
+                'UNSUPPORTED_STORAGE'
+            );
+        }
+
         this._metadata = CollectionMetadata.fromRecord(
             this.name, collRecord, this._serializer, this._base64, dbName, this.database._connect
         );
@@ -8473,8 +8481,9 @@ class Database {
      */
     async _eraseCollection(name) {
         await this._withConnection(db => {
-            const stored = db.objectStoreNames.contains(name);
-            const tx = db.transaction(stored ? ['__meta', name] : '__meta', 'readwrite');
+            // A later version can have further stores for a collection
+            const stores = Array.from(db.objectStoreNames).filter(store => store === name || store.startsWith(`${name}\0`));
+            const tx = db.transaction(['__meta', ...stores], 'readwrite');
             const meta = tx.objectStore('__meta');
             meta.delete(`collmeta_${this.name}_${name}`);
             meta.delete(`idxmeta_${this.name}_${name}`);
@@ -8482,7 +8491,7 @@ class Database {
             meta.delete(IDBKeyRange.bound(...IndexManager.markRange(this.name, name)));
             meta.delete(IDBKeyRange.bound(...IndexManager.blobRange(this.name, name)));
             meta.delete(IDBKeyRange.bound(...IndexManager.formerBlobRange(this.name, name)));
-            if (stored) tx.objectStore(name).clear();
+            for (const store of stores) tx.objectStore(store).clear();
             return _committed(tx);
         }).catch(e => { throw _asTransactionError(e); });
 

@@ -1341,6 +1341,13 @@ test('a database written by 0.16.0 opens unchanged', async env => {
     const s = await lacerta.getSecureDatabase('fixsec', want.pin); const sc = await s.getCollection('vault'); eq((await sc.getAll()).map(x => x.v), want.vault); eq(await s.getPrivateKey('w', 'aad'), 'the-key');
 });
 
+test('a collection stored by a later version is left alone, and can be dropped', async () => {
+    const name = uid('db'); let db = await lacerta.getDatabase(name, { collections: ['c', 'c\0packed'] }), c = await db.getCollection('c'); await c.add({ _id: '1' }); await db.close(); db = await lacerta.getDatabase(name);
+    const tx = db._db.transaction(['__meta', 'c\0packed'], 'readwrite'), meta = tx.objectStore('__meta'); meta.put({ ...await request(meta.get(`collmeta_${name}_c`)), storage: 'packed' }); tx.objectStore('c\0packed').put({ _id: 'x', _modified: 1 }); await txDone(tx);
+    await rejects(db.getCollection('c'), 'UNSUPPORTED_STORAGE'); c = db.ensureCollection('c'); await rejects(c.getAll(), 'UNSUPPORTED_STORAGE'); await rejects(c.add({}), 'UNSUPPORTED_STORAGE'); await rejects(db.export(), 'UNSUPPORTED_STORAGE');
+    await db.dropCollection('c'); eq(await request(db._db.transaction('c\0packed').objectStore('c\0packed').count()), 0); await c.add({ _id: '2' }); eq(ids(await c.getAll()), ['2']);
+});
+
 export async function runSuite(library, env = {}) {
     L = library; const results = []; env.fixture = env.fixture || (async () => null);
     for (const t of tests) {

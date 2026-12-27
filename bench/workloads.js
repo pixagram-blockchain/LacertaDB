@@ -26,7 +26,7 @@ export async function run(L, { N = 10000, reps = 5, only = null } = {}) {
     const time = async (name, fn, { k = reps, before } = {}) => {
         if (!want(name)) return;
         const t = [];
-        for (let i = 0; i < k; i++) { let ctx; if (before) ctx = await before(i); const s = performance.now(); await fn(i, ctx); t.push(performance.now() - s); }
+        for (let i = 0; i < k; i++) { let ctx; if (before) { ctx = await before(i); await new Promise(r => setTimeout(r, 50)); } const s = performance.now(); await fn(i, ctx); t.push(performance.now() - s); }
         res[name] = +median(t).toFixed(3);
     };
     const docs = makeDocs(N);

@@ -113,9 +113,32 @@ LacertaDB is a **browser-native** document database built for Web3 applications,
 
 #### 0.17.0 compared with 0.16.0
 
-Median times in Chrome 159 with 10,000 documents of about 750 bytes stored on disk. Run them in your browser with `bench/index.html`.
+Median times in Chrome 159 on a virtual machine with 4 cores, with 10,000 documents of about 750 bytes stored on disk. Run them in your browser with `bench/index.html`.
 
-BENCHTABLE
+| Operation | 0.16.0 | 0.17.0 | Speedup |
+|-----------|-------:|-------:|--------:|
+| Update 100 documents, `batchUpdate()` | 134 ms | 12 ms | **11×** |
+| Delete 100 documents, `batchDelete()` | 135 ms | 15 ms | **8.7×** |
+| 1,000 concurrent `add()` | 352 ms | 72 ms | **4.9×** |
+| 200 `update()`, one after the other | 203 ms | 116 ms | **1.7×** |
+| Add 2,000 documents, `batchAdd()` | 152 ms | 138 ms | **1.1×** |
+| The same with 3 indexes | 148 ms | 152 ms | **1.0×** |
+| 1,000 concurrent `get()`, uncached | 71 ms | 34 ms | **2.1×** |
+| 300 `get()`, one after the other, uncached | 64 ms | 41 ms | **1.6×** |
+| Read all | 161 ms | 118 ms | **1.4×** |
+| Query without an index, 50% match | 246 ms | 123 ms | **2.0×** |
+| Query without an index, `sort` and `limit: 20` | 226 ms | 122 ms | **1.8×** |
+| Indexed range, about 2,000 documents | 85 ms | 60 ms | **1.4×** |
+| Indexed range, `sort` and `limit: 20` | 285 ms | 1.9 ms | **150×** |
+| 50 indexed lookups of about 20 documents | 57 ms | 41 ms | **1.4×** |
+| Text search | 5.3 ms | 5.0 ms | **1.1×** |
+| Aggregation, `$match` and `$group` | 285 ms | 125 ms | **2.3×** |
+| Create a B-tree index | 259 ms | 137 ms | **1.9×** |
+| Create a text index | 244 ms | 158 ms | **1.5×** |
+| Add 1,000 encrypted documents | 84 ms | 94 ms | **0.9×** |
+| Read 5,000 encrypted documents | 158 ms | 98 ms | **1.6×** |
+| Add 1,000 compressed documents | 163 ms | 134 ms | **1.2×** |
+| Read 3,000 compressed documents | 402 ms | 147 ms | **2.7×** |
 
 **Why the Gap? It's the Serializer.** LacertaDB uses [TurboSerial](https://www.npmjs.com/package/@pixagram/turboserial).
 
@@ -1223,6 +1246,7 @@ try {
 | `UNPACK_FAILED` | A stored document is unreadable | Encrypted document in a database that was opened without a PIN |
 | `DATABASE_CLOSED` | The database was closed, or deleted in another tab | Get it again with `getDatabase()` |
 | `INVALID_INDEX` | The options of an index contradict each other | `hashed` is for `btree` and `hash` indexes only |
+| `UNSUPPORTED_STORAGE` | A later version of LacertaDB has stored this collection in another way | Update LacertaDB |
 | `MIGRATION_FAILED` | Some documents could not be migrated | The message names one and says why; the version stays, so the migration can run again |
 | `IMPORT_PARSE_FAILED` | Import data could not be parsed | Corrupted or incompatible backup data |
 | `INVALID_FORMAT` | Unsupported export format | Use `'json'` or `'encrypted'` |
