@@ -840,7 +840,8 @@ test('indexes are right again at the next start after two tabs have written', as
         'an index created while the other writes': async (a, b) => { const some = Array.from({ length: 12 }, (_, i) => b.add({ n: i % 3, u: 'w' + i }).then(() => sleep(i), e => e)); await a.createIndex('n'); await Promise.all(some); await pause(a); },
         'an index replaced by one tab': async (a, b) => { await a.dropIndex('k'); await a.createIndex('n', { name: 'k' }); await b.add({ k: 1, n: 1, u: 'b' }); await pause(b); await a.add({ k: 2, n: 2, u: 'a' }); await pause(a); },
         'deleted by the other': async (a, b) => { await b.delete('0'); await a.update('1', { k: 9 }); await pause(a); await pause(b); },
-        'emptied by the other': async (a, b) => { await b.clear({ force: true }); await a.add({ k: 9, u: 'z' }); await pause(a); await pause(b); }
+        'emptied by the other': async (a, b) => { await b.clear({ force: true }); await a.add({ k: 9, u: 'z' }); await pause(a); await pause(b); },
+        'dropped by the other, which starts over': async (a, b) => { await a.update('1', { k: 9 }); await b.database.dropCollection('c'); const c = await (await b.database.createCollection('c')).init(); await c.createIndex('k'); await a.add({ k: 1, u: 'late' }); await pause(c); }
     })) for (const options of [{}, { pin: '1' }]) {
         const name = uid('db'), [first, second] = [new L.LacertaDB(), new L.LacertaDB()], open = async l => { const c = await (await l.getDatabase(name, { collections: ['c'], ...options })).getCollection('c'); await c.indexesReady(); return c; };
         const a = await open(first); await a.createIndex('k'); await a.createIndex('u', { unique: true }); await a.batchAdd(Array.from({ length: 6 }, (_, i) => ({ _id: String(i), k: i % 2, n: i, u: i }))); await a.database.flush();

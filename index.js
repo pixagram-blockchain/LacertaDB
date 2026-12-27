@@ -3642,6 +3642,18 @@ class IndexManager {
         meta.put({ ...saved, defs });
     }
 
+    /** Delete what is stored about the indexes, in the transaction that deletes the collection. */
+    erase(meta) {
+        meta.delete(this._metaKey());
+        meta.delete(this._savedKey());
+        meta.delete(IDBKeyRange.bound(...IndexManager.blobRange(this._dbName, this._collName)));
+        meta.delete(this._formerBlobRange());
+        // Another tab may go on writing, and a mark of the last moments stands for that as well
+        meta.getAll(this._markRange()).onsuccess = event => {
+            for (const { _id, until } of event.target.result) if (_id === this._markKey || until < Date.now()) meta.delete(_id);
+        };
+    }
+
     // ---- Structures ----
 
     static _createStructure(type) {
@@ -8501,11 +8513,7 @@ class Database {
             const tx = db.transaction(['__meta', ...stores], 'readwrite');
             const meta = tx.objectStore('__meta');
             meta.delete(`collmeta_${this.name}_${name}`);
-            meta.delete(`idxmeta_${this.name}_${name}`);
-            meta.delete(IndexManager.savedKey(this.name, name));
-            meta.delete(IDBKeyRange.bound(...IndexManager.markRange(this.name, name)));
-            meta.delete(IDBKeyRange.bound(...IndexManager.blobRange(this.name, name)));
-            meta.delete(IDBKeyRange.bound(...IndexManager.formerBlobRange(this.name, name)));
+            this._handles.get(name)._indexManager.erase(meta);
             for (const store of stores) tx.objectStore(store).clear();
             return _committed(tx);
         }).catch(e => { throw _asTransactionError(e); });
