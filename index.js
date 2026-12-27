@@ -481,6 +481,7 @@ class QuickStore {
             if (!this._dirty) return;
             await this._persistDirty();
             if (!this._lastError) return;
+            if (_isHopeless(this._lastError)) throw this._lastError;
         }
         throw new LacertaDBError('QuickStore flush failed', 'QUICKSTORE_FLUSH_FAILED', this._lastError);
     }
@@ -3385,6 +3386,7 @@ class IndexManager {
 
         for (const { name, ...index } of metadata.indexes) this._addDefinition(name, index);
         if (this._indexes.size === 0) {
+            if (this._storedDefs !== '') await this._forgetFormer();
             this._known = new Map(marks.filter(m => m.until < Date.now()).map(m => [m._id, m.number]));
             this._tidy = marks.length > 0;
             this._schedulePersist();
@@ -3408,16 +3410,18 @@ class IndexManager {
         }
     }
 
-    /** 0.16 has dropped the collection, and with it the definitions, but not what it does not know. */
+    /** There are no definitions any more, but something of the former ones is left. 0.16 does not know of it. */
     async _forgetFormer() {
         await this._collection.database._withConnection(db => {
             const tx = db.transaction('__meta', 'readwrite');
             const meta = tx.objectStore('__meta');
-            meta.get(this._metaKey()).onsuccess = event => { if (event.target.result === undefined) this.erase(meta); };
+            meta.get(this._metaKey()).onsuccess = event => {
+                const bytes = _metaBytes(event.target.result, this._base64);
+                if (bytes && this._serializer.deserialize(bytes).indexes.length > 0) return; // new ones, of another tab
+                this._readMarks(meta, saved => this._putDefs(meta, saved, ''));
+            };
             return _committed(tx);
         });
-        this._generation = undefined;
-        this._storedDefs = '';
     }
 
     _startRestore(indexName, index, record) {
@@ -4237,6 +4241,9 @@ const _isTransient = e => ['InvalidStateError', 'AbortError', 'UnknownError', 'T
 /** What a browser API reported, if that is what an error is about. */
 const _causeOf = e => (e instanceof LacertaDBError && e.originalError) || e;
 
+/** Whether the database can't be used, now or ever, so that there is no point in trying the same again at once. */
+const _isHopeless = e => ['DATABASE_CLOSED', 'DATABASE_OPEN_BLOCKED'].includes(e.code);
+
 const _asTransactionError = e => (e instanceof LacertaDBError ? e : new LacertaDBError(
     `Transaction failed${e && e.message ? `: ${e.message}` : ''}`, 'TRANSACTION_FAILED', e
 ));
@@ -4391,16 +4398,19 @@ class DocumentStore {
 
     /**
      * All records in key order as they are at one moment, a page at a time. They are read as fast as
-     * possible and wait in memory for the caller, who wants them all.
+     * possible and wait in memory for the caller, who wants them all. If they have to be read again,
+     * they may be others by then: null means that those so far are void.
      */
     async *snapshot(count = Infinity) {
         const pages = [];
-        let failed = null, complete = false;
+        let n = 0, again = false, failed = null, complete = false;
         let news, more = new Promise(resolve => { news = resolve; });
         const tell = () => { news(); more = new Promise(resolve => { news = resolve; }); };
 
         this._read((store, resolve) => {
             pages.length = 0; // of an attempt that failed
+            if (n > 0) again = true;
+            n = 0;
             let left = count;
             const next = after => {
                 const size = Math.min(left, DocumentStore.PAGE);
@@ -4415,9 +4425,12 @@ class DocumentStore {
             next();
         }).then(() => { complete = true; tell(); }, e => { failed = e; tell(); });
 
-        for (let n = 0; ;) {
+        for (;;) {
             if (failed) throw failed;
-            if (n < pages.length) {
+            if (again) {
+                again = false;
+                yield null;
+            } else if (n < pages.length) {
                 const records = pages[n];
                 pages[n++] = null;
                 yield records;
@@ -4887,6 +4900,7 @@ class _PersistedMeta {
             if (!this._dirty) return;
             await this._persistToStorage();
             if (!this._lastError) return;
+            if (_isHopeless(this._lastError)) throw this._lastError;
         }
         throw new LacertaDBError(`${this.constructor.name} flush failed`, 'META_FLUSH_FAILED', this._lastError);
     }
@@ -7082,6 +7096,7 @@ class Collection {
 
         const out = [];
         for await (const records of this._store.snapshot(limit)) {
+            if (records === null) { out.length = 0; continue; }
             let docs = this._decodeAll(records);
             if (docs instanceof Promise) docs = await docs;
             for (const doc of docs) if (doc !== null) out.push(doc);
@@ -7904,7 +7919,8 @@ class Database {
             if (storedStores) {
                 const decoded = this._base64.decode(storedStores);
                 const list = this._serializer.deserialize(decoded);
-                for (const name of list) this._knownStores.add(name);
+                // A later version may have written them, and only that may create the stores for its format
+                for (const name of list) if (!name.endsWith('\0packed')) this._knownStores.add(name);
             }
         } catch (_) {
             this._idbVersion = this._idbVersion || 1;
@@ -8196,7 +8212,7 @@ class Database {
             }
 
             // One transaction for every database-level record
-            const [dbmetaRecord, settingsRecord, quickRecord, encRecord, identity, collRecords] = await this._withConnection(db => Database._metaRead(db, [
+            const read = () => this._withConnection(db => Database._metaRead(db, [
                 { key: `dbmeta_${this.name}` },
                 { key: `settings_${this.name}` },
                 { key: `quickstore_${this.name}` },
@@ -8204,7 +8220,13 @@ class Database {
                 { key: this._identityKey },
                 { range: [`collmeta_${this.name}_`, `collmeta_${this.name}_\uffff`] }
             ]));
-            this._identity = (identity || await this._identify()).identity;
+            let records = await read();
+            if (records[4] === null) {
+                this._identity = (await this._identify()).identity;
+                records = await read(); // another tab may have deleted it in between, and this is a new one
+            }
+            const [dbmetaRecord, settingsRecord, quickRecord, encRecord, { identity }, collRecords] = records;
+            this._identity = identity;
 
             // Key derivation (PBKDF2, hundreds of ms) only needs the salt: start it
             // now so it overlaps the rest of init instead of following it.
@@ -8659,7 +8681,8 @@ class Database {
     /** @returns {Promise<void>} */
     async updateSettings(newSettings) {
         if (this._closing) throw this._closedError();
-        return this._settings.updateSettings(newSettings);
+        await this._settings.updateSettings(newSettings);
+        if (this._deleted) throw this._closedError();
     }
 
     /** @private Everything an export or a backup holds of this database. */
@@ -8758,7 +8781,7 @@ class Database {
         const outcomes = await Promise.allSettled([...drops, others, previous]);
         const failed = outcomes.slice(0, -1).find(o => o.status === 'rejected');
         if (failed) throw failed.reason;
-        await Promise.all([this._metadata.flush(), quick]).catch(e => { throw this._deleted ? this._closedError() : e; });
+        await Promise.all([this._metadata.flush(), quick]);
     }
 
     /**
@@ -8774,8 +8797,9 @@ class Database {
     /** @private Save what is kept about the collections, once they are saved themselves. */
     async _save(collections) {
         const outcomes = await Promise.allSettled(collections);
-        outcomes.push(...await Promise.allSettled([this._metadata, this._settings, this._quickStore].map(part => part.flush())));
-        const failed = outcomes.find(o => o.status === 'rejected');
+        const blocked = outcomes.find(o => o.status === 'rejected' && o.reason.code === 'DATABASE_OPEN_BLOCKED');
+        if (!blocked) outcomes.push(...await Promise.allSettled([this._metadata, this._settings, this._quickStore].map(part => part.flush())));
+        const failed = blocked || outcomes.find(o => o.status === 'rejected');
         if (failed && !this._deleted) throw failed.reason; // or there is nothing to save any more
     }
 
@@ -8957,6 +8981,9 @@ class LacertaDB {
             deleteReq.onerror = resolve;
             deleteReq.onblocked = resolve;
         });
+
+        // A tab that was just reconnecting may have written these again, and the database would still be listed
+        for (const suffix of ['idb_version', 'idb_stores']) _lsRemove(`lacertadb_${name}_${suffix}`);
     }
 
     /** Until it is closed, getDatabase() has to know about it. */

@@ -885,6 +885,9 @@ test('what is kept about indexes goes when a collection has none any more', asyn
     // 0.16 drops a collection without knowing of all that belongs to its indexes
     const db = await lacerta.getDatabase(name), c = db.ensureCollection('c'); await c.createIndex('k'); await c.add({ k: 4 }); await c.flush(); await request(db._db.transaction('__meta', 'readwrite').objectStore('__meta').delete(c._indexManager._metaKey())); await db.close(); eq(await kept(name, IndexManager.blobRange(name, 'c')), 1);
     for (let i = 0; i < 3; i++) await use(name); eq(await kept(name, IndexManager.blobRange(name, 'c')), 0); ok(await kept(name, IndexManager.markRange(name, 'c')) <= 1, 'the marks have piled up');
+    // or the last of them
+    const last = await lacerta.getDatabase(name), d = last.ensureCollection('c'), meta = act => request(act(last._db.transaction('__meta', 'readwrite').objectStore('__meta'))); await d.createIndex('k'); await d.add({ k: 5 }); await d.flush(); const records = [await meta(s => s.get(IndexManager.savedKey(name, 'c'))), ...await meta(s => s.getAll(IDBKeyRange.bound(...IndexManager.blobRange(name, 'c'))))]; eq(records.length, 2);
+    await d.dropIndex('k'); await d.flush(); for (const record of records) await meta(s => s.put(record)); await last.close(); for (let i = 0; i < 3; i++) await use(name); eq(await kept(name, IndexManager.blobRange(name, 'c')), 0); ok(await kept(name, IndexManager.markRange(name, 'c')) <= 1, 'the marks have piled up');
 });
 
 test('one tab that writes, and one that reads, keep the saved indexes', async () => {
@@ -901,6 +904,26 @@ test('a database deleted and created again in another tab is another one', async
     const tab = new L.LacertaDB(), gone = uid('db'); await tab.getDatabase(gone); await (await lacerta.getDatabase(gone)).close(); await lacerta.dropDatabase(gone); await sleep(20); ok(!(await tab.listDatabases()).includes(gone)); await quietly(() => tab.createBackup()); if (indexedDB.databases) ok(!(await indexedDB.databases()).some(d => d.name === `lacertadb_${gone}`), 'a backup has brought it back'); await tab.close();
     // also if that is only found out while closing
     const [c, d] = await twoTabs([{ _id: '1' }]), { name: reused } = c.database; await d.add({ _id: '2' }); d.database.quickStore.add('old', { v: 1 }); await c.database.createCollection('x'); eq(d.database._db, null); await lacerta.dropDatabase(reused); const next = await lacerta.getDatabase(reused); await quietly(() => d.database.close().catch(() => {})); await next.close(); const { quickStore, metadata } = await lacerta.getDatabase(reused); eq([quickStore.size, Object.keys(metadata.collections)], [0, []]);
+});
+
+test('whatever saves something says that the database was deleted', async () => {
+    for (const act of [c => c.flush(), c => c.database.quickStore.clear(), c => c.database.updateSettings({ sizeLimitKB: 1e6 }), c => c.database.clearAll()]) {
+        const [a, b] = await twoTabs([{ _id: '1' }]), { name } = a.database; await b.add({ _id: '2' }); await a.database.createCollection('x'); b.database.quickStore.add('k', { v: 1 }); b._metadata._dirty = true; await lacerta.dropDatabase(name); const knows = b.database.closed; await quietly(async () => { const code = await (async () => act(b))().then(() => null, e => e.code); if (code !== null || !knows) eq(code, 'DATABASE_CLOSED'); }); ok(!(await lacerta.listDatabases()).includes(name));
+    }
+    const [a, b] = await twoTabs([{ _id: '1' }]), adding = b.batchAdd(Array.from({ length: 500 }, (_, i) => ({ i }))).catch(() => {}), flushing = b.flush().then(() => null, e => e.code); await quietly(async () => { await lacerta.dropDatabase(a.database.name); ok([null, 'DATABASE_CLOSED'].includes(await flushing), await flushing); await adding; });
+});
+
+test('a database of an older version that is deleted while it is opened is another one', async () => {
+    const db = await freshDb(), { name } = db; await (await db.createCollection('old')).add({}); await db.close();
+    const raw = await request(indexedDB.open(`lacertadb_${name}`)), tx = raw.transaction('__meta', 'readwrite'); tx.objectStore('__meta').delete(`identity_${name}`); await txDone(tx); const { version } = raw; raw.close(); const { _identify } = L.Database.prototype; let n = 0;
+    L.Database.prototype._identify = async function () { if (n++ === 0) { (await request(indexedDB.open(`lacertadb_${name}`, version + 1))).close(); await request(indexedDB.deleteDatabase(`lacertadb_${name}`)); } return _identify.call(this); };
+    try { const next = await lacerta.getDatabase(name); eq(n, 1); eq(next.listCollections(), []); await next.close(); } finally { L.Database.prototype._identify = _identify; } eq((await lacerta.getDatabase(name)).listCollections(), []);
+});
+
+test('getAll() returns one state also if the browser aborts it in the middle', async () => {
+    const c = await freshCollection(), docs = Array.from({ length: 6000 }, (_, i) => ({ _id: String(10000 + i) })); await c.batchAdd(docs); const { getAll } = IDBObjectStore.prototype, { _db: db } = c; let n = 0;
+    IDBObjectStore.prototype.getAll = function (...args) { const r = getAll.apply(this, args); if (this.name === 'c' && ++n === 4) { this.transaction.abort(); db.transaction('c', 'readwrite').objectStore('c').delete(IDBKeyRange.upperBound('11500')); } return r; };
+    try { const found = ids(await c.getAll()); ok(n > 4); ok(found.length > 3000 && found.length < 6000, `${found.length} documents`); eq(found, ids(await c.getAll())); eq(found, ids(docs).slice(-found.length)); } finally { IDBObjectStore.prototype.getAll = getAll; }
 });
 
 test('databases from when every collection had its own are taken over, and those of others left alone', async () => {
@@ -1126,8 +1149,8 @@ test('collections can be created while others are busy', async () => {
 test('size limits evict the oldest documents', async () => {
     const db = await freshDb({ collections: ['c'] }); await db.updateSettings({ sizeLimitKB: 40, bufferLimitKB: 30, freeSpaceEvery: 0 });
     const c = await db.getCollection('c'); const keep = await c.add({ keep: 1 }, { permanent: true });
-    for (let i = 0; i < 60; i++) await c.add({ i, pad: 'x'.repeat(1000) });
-    ok(c.metadata.sizeKB <= 31, `${c.metadata.sizeKB} KB kept`); const all = await c.getAll(); ok(all.some(d => d._id === keep) && all.some(d => d.i === 59) && !all.some(d => d.i === 0)); eq(all.length, c.metadata.length);
+    const used = await c.add({ i: -1, pad: 'x'.repeat(1000) }); for (let i = 0; i < 60; i++) { await c.add({ i, pad: 'x'.repeat(1000) }); if (i % 5 === 0) { await sleep(2); await c.update(used, { n: i }); } }
+    ok(c.metadata.sizeKB <= 31, `${c.metadata.sizeKB} KB kept`); const all = await c.getAll(); ok(all.some(d => d._id === keep) && all.some(d => d.i === 59) && !all.some(d => d.i === 0)); ok(all.some(d => d._id === used), 'one that was changed lately is gone'); eq(all.length, c.metadata.length);
 });
 
 test('QuickStore', async () => {

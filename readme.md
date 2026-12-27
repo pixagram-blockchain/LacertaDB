@@ -397,7 +397,7 @@ Each database manages its own collections, encryption, settings, and QuickStore.
 
 | Method | Parameters | Returns | Description |
 |--------|------------|---------|-------------|
-| `createCollection` | `name` | `Promise<Collection>` | Create a new collection (throws if exists) |
+| `createCollection` | `name` | `Promise<Collection>` | Create a collection, or open an existing one (throws if something in this tab has already asked for it) |
 | `getCollection` | `name` | `Promise<Collection>` | Get existing collection (auto-initializes) |
 | `dropCollection` | `name` | `Promise<void>` | Delete a collection with its documents and indexes |
 | `listCollections` | — | `string[]` | List collection names |
