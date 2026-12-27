@@ -877,6 +877,16 @@ test('indexes created and dropped one after the other are saved', async () => {
     eq(await indexesTrue(name, 'after each'), 0, 'nothing had to be rebuilt');
 });
 
+test('what is kept about indexes goes when a collection has none any more', async () => {
+    const kept = async (name, [from, to]) => { const l = new L.LacertaDB(), db = await l.getDatabase(name), n = await request(db._db.transaction('__meta').objectStore('__meta').count(IDBKeyRange.bound(from, to))); await l.close(); return n; };
+    const use = async name => { const l = new L.LacertaDB(), c = (await l.getDatabase(name)).ensureCollection('c'); await c.add({ k: 1 }); await sleep(260); await l.close(); };
+    const a = await freshCollection(), { name } = a.database, { IndexManager } = L; await a.createIndex('k'); const b = (await new L.LacertaDB().getDatabase(name)).ensureCollection('c'); await b.add({ k: 2 }); await a.database.dropCollection('c'); await b.add({ k: 3 }); await a.database.close(); await b.database.close();
+    for (let i = 0; i < 4; i++) await use(name); ok(await kept(name, IndexManager.markRange(name, 'c')) <= 2, 'the marks have piled up');
+    // 0.16 drops a collection without knowing of all that belongs to its indexes
+    const db = await lacerta.getDatabase(name), c = db.ensureCollection('c'); await c.createIndex('k'); await c.add({ k: 4 }); await c.flush(); await request(db._db.transaction('__meta', 'readwrite').objectStore('__meta').delete(c._indexManager._metaKey())); await db.close(); eq(await kept(name, IndexManager.blobRange(name, 'c')), 1);
+    for (let i = 0; i < 3; i++) await use(name); eq(await kept(name, IndexManager.blobRange(name, 'c')), 0); ok(await kept(name, IndexManager.markRange(name, 'c')) <= 1, 'the marks have piled up');
+});
+
 test('one tab that writes, and one that reads, keep the saved indexes', async () => {
     const name = uid('db'), other = new L.LacertaDB(), a = await (await lacerta.getDatabase(name, { collections: ['c'] })).getCollection('c'); await a.createIndex('k'); await a.add({ k: 1 }); await a.database.flush();
     const b = await (await other.getDatabase(name)).getCollection('c'); await b.indexesReady(); eq((await b.query({ k: 1 })).length, 1);
@@ -889,6 +899,8 @@ test('a database deleted and created again in another tab is another one', async
     await a.database.createCollection('x'); eq(other._db, null, 'this tab has no connection that would tell'); await lacerta.dropDatabase(name); const again = await lacerta.getDatabase(name); await again.createCollection('c'); await again.createCollection('y');
     await rejects(b.get('secret'), 'DATABASE_CLOSED'); ok(other.closed); await rejects(b.add({}), 'DATABASE_CLOSED'); await rejects(async () => other.quickStore.add('a', { v: 1 }), 'DATABASE_CLOSED'); eq(ids(await (await again.getCollection('c')).getAll()), []); await again.close(); eq((await lacerta.getDatabase(name)).quickStore.size, 0);
     const tab = new L.LacertaDB(), gone = uid('db'); await tab.getDatabase(gone); await (await lacerta.getDatabase(gone)).close(); await lacerta.dropDatabase(gone); await sleep(20); ok(!(await tab.listDatabases()).includes(gone)); await quietly(() => tab.createBackup()); if (indexedDB.databases) ok(!(await indexedDB.databases()).some(d => d.name === `lacertadb_${gone}`), 'a backup has brought it back'); await tab.close();
+    // also if that is only found out while closing
+    const [c, d] = await twoTabs([{ _id: '1' }]), { name: reused } = c.database; await d.add({ _id: '2' }); d.database.quickStore.add('old', { v: 1 }); await c.database.createCollection('x'); eq(d.database._db, null); await lacerta.dropDatabase(reused); const next = await lacerta.getDatabase(reused); await quietly(() => d.database.close().catch(() => {})); await next.close(); const { quickStore, metadata } = await lacerta.getDatabase(reused); eq([quickStore.size, Object.keys(metadata.collections)], [0, []]);
 });
 
 test('databases from when every collection had its own are taken over, and those of others left alone', async () => {
@@ -908,7 +920,7 @@ test('a database deleted in another tab does not come back', async () => {
     for (const op of [() => c.add({ k: 2 }), () => c.getAll(), () => db.getCollection('c'), () => c.upsert('a', { k: 3 })]) await rejects(op, 'DATABASE_CLOSED'); ok(!await exists(), 'it is back');
     const again = await lacerta.getDatabase(name); eq([again.listCollections(), again.quickStore.size], [[], 0]); await (await again.createCollection('c')).add({ _id: 'a' }); eq((await again.getCollection('c')).metadata.length, 1);
     // also when the tab had already given up its connection
-    db._deleted = false; again._db.close(); again._db = null; await other.dropDatabase(name); await rejects((await again.getCollection('c')).add({}), 'DATABASE_CLOSED'); ok(!await exists(), 'it is back'); await other.close();
+    db._deleted = false; again._db.close(); again._db = null; await other.dropDatabase(name); await rejects(async () => (await again.getCollection('c')).add({}), 'DATABASE_CLOSED'); ok(!await exists(), 'it is back'); await other.close();
 });
 
 test('a collection opened without the PIN does not spoil its indexes', async () => {

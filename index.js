@@ -3367,6 +3367,8 @@ class IndexManager {
         }
 
         if (!bytes) {
+            if (this._storedDefs !== '') await this._forgetFormer();
+            this._known = new Map(marks.filter(m => m.until < Date.now()).map(m => [m._id, m.number]));
             this._tidy = marks.length > 0; // nobody else will: there is nothing to save
             this._schedulePersist();
             return;
@@ -3404,6 +3406,18 @@ class IndexManager {
             if (usable) this._startRestore(name, index, record);
             else this._enqueueBuild(name);
         }
+    }
+
+    /** 0.16 has dropped the collection, and with it the definitions, but not what it does not know. */
+    async _forgetFormer() {
+        await this._collection.database._withConnection(db => {
+            const tx = db.transaction('__meta', 'readwrite');
+            const meta = tx.objectStore('__meta');
+            meta.get(this._metaKey()).onsuccess = event => { if (event.target.result === undefined) this.erase(meta); };
+            return _committed(tx);
+        });
+        this._generation = undefined;
+        this._storedDefs = '';
     }
 
     _startRestore(indexName, index, record) {
@@ -7953,6 +7967,9 @@ class Database {
     _onDeleted() {
         if (this._closed) return;
         this._deleted = true;
+        this._closed = true; // a close() under way must not write to the new one either
+        if (this._db) this._db.close();
+        this._db = null;
         this.close({ flush: false }).catch(() => {});
     }
 
@@ -8741,7 +8758,7 @@ class Database {
         const outcomes = await Promise.allSettled([...drops, others, previous]);
         const failed = outcomes.slice(0, -1).find(o => o.status === 'rejected');
         if (failed) throw failed.reason;
-        await Promise.all([this._metadata.flush(), quick]);
+        await Promise.all([this._metadata.flush(), quick]).catch(e => { throw this._deleted ? this._closedError() : e; });
     }
 
     /**
