@@ -402,7 +402,11 @@ class QuickStore {
 
     _ensureWritable() {
         this._ensureHydrated();
-        if (this._sealed) throw new LacertaDBError(`Database '${this._dbName}' is closed`, 'DATABASE_CLOSED');
+        if (this._sealed) throw this._closedError();
+    }
+
+    _closedError() {
+        return new LacertaDBError(`Database '${this._dbName}' is closed`, 'DATABASE_CLOSED');
     }
 
     _cancelTimer() {
@@ -524,28 +528,15 @@ class QuickStore {
 
     /**
      * Drop every document, in memory and in IDB.
-     * @returns {Promise<void>}
+     * @returns {Promise<void>} rejects if that could not be written; it is tried again then
      */
-    clear() {
+    async clear() {
+        if (this._sealed) throw this._closedError(); // it need not be hydrated
         this._docs.clear();
-        this._dirty = false;
         this._corruptRecord = null;
-        this._cancelTimer();
-
-        // Clean up any legacy localStorage keys
-        const keyPrefix = `lacertadb_${this._dbName}_quickstore_`;
-        _lsRemove(`${keyPrefix}index`);
-        if (this._legacyKeys) {
-            this._legacyKeys.forEach(_lsRemove);
-            this._legacyKeys = null;
-        }
-
-        if (this._idb) {
-            return _withIDB(this._idb, db => Database._deleteMeta(db, this._metaKey)).catch(e => {
-                console.warn('QuickStore clear: IDB delete failed', e);
-            });
-        }
-        return Promise.resolve();
+        _lsRemove(`lacertadb_${this._dbName}_quickstore_index`);
+        this._dirty = true;
+        await this.flush();
     }
 
     get size() {
@@ -1584,10 +1575,15 @@ const _idsOf = held => (held instanceof Set ? Array.from(held) : [held]);
 const _idCount = held => (held instanceof Set ? held.size : 1);
 
 /** The keys that hold a document; `each` as for _packPostings(). */
-function _keysHolding(docId, each) {
-    const keys = [];
-    each((key, held) => { if (held instanceof Set ? held.has(docId) : held === docId) keys.push(key); });
-    return keys;
+function _keysHolding(docIds, each) {
+    const out = new Map();
+    const add = (id, key) => { const keys = out.get(id); if (keys) keys.push(key); else out.set(id, [key]); };
+    each((key, held) => {
+        if (!(held instanceof Set)) { if (docIds.has(held)) add(held, key); }
+        else if (held.size < docIds.size) { for (const id of held) if (docIds.has(id)) add(id, key); }
+        else for (const id of docIds) if (held.has(id)) add(id, key);
+    });
+    return out;
 }
 
 /**
@@ -1768,9 +1764,8 @@ class BTreeIndex {
     }
 
     /** Remove a document whatever its keys are. Slow: they have to be looked for. */
-    removeDocument(docId) {
-        for (const key of _keysHolding(docId, visit => this._each(visit))) this.remove(key, docId);
-    }
+    keysHolding(docIds) { return _keysHolding(docIds, visit => this._each(visit)); }
+    removeKey(key, docId) { this.remove(key, docId); }
 
     find(key) {
         const h = this._held(key);
@@ -2795,9 +2790,8 @@ class HashIndex {
     }
 
     /** Remove a document whatever its values are. Slow: they have to be looked for. */
-    removeDocument(docId) {
-        for (const key of _keysHolding(docId, visit => this._map.forEach((held, key) => visit(key, held)))) this._remove(key, docId);
-    }
+    keysHolding(docIds) { return _keysHolding(docIds, visit => this._map.forEach((held, key) => visit(key, held))); }
+    removeKey(key, docId) { this._remove(key, docId); }
 
     has(value) {
         return this._map.has(HashIndex._keyOf(value));
@@ -3228,9 +3222,15 @@ class IndexManager {
                         // been written once its time is over, or if it is the same after that long.
                         const over = m => m.until < Date.now() || seen.get(m._id) === m.number;
                         current = marks.filter(m => !over(m) && !this._isIncluded(m));
+                        if (former > 0) {
+                            saved.generation = `${this._markKey}.${Date.now()}.${Math.random()}`;
+                            meta.put({ ...saved });
+                            meta.delete(IDBKeyRange.bound(...IndexManager.blobRange(this._dbName, this._collName)));
+                        }
                         this._generation = saved.generation;
                         this._known = new Map(marks.filter(over).map(m => [m._id, m.number]));
                         this._incomplete = false;
+                        this.heardAt = Date.now();
                         if (former > 0) meta.delete(this._formerBlobRange());
                     }
                     // What has been written up to here is going to be read
@@ -3349,6 +3349,7 @@ class IndexManager {
         this._generation = saved ? saved.generation : undefined;
         this._storedDefs = saved ? saved.defs : '';
         this._tidy = marks.length > 8;
+        this.heardAt = Date.now();
 
         let bytes = _metaBytes(definitions, this._base64);
         let legacyLsKey = null;
@@ -3381,6 +3382,12 @@ class IndexManager {
         if (!metadata || !Array.isArray(metadata.indexes)) return;
 
         for (const { name, ...index } of metadata.indexes) this._addDefinition(name, index);
+        if (this._indexes.size === 0) {
+            this._known = new Map(marks.filter(m => m.until < Date.now()).map(m => [m._id, m.number]));
+            this._tidy = marks.length > 0;
+            this._schedulePersist();
+            return;
+        }
 
         if (legacyLsKey) {
             // Migrate definitions to IDB; drop the localStorage copy once written
@@ -3479,15 +3486,23 @@ class IndexManager {
         return _id === this._markKey || (defs === this._defs && !affecting) || this._known.get(_id) === number;
     }
 
+    /** Whether an index may hold several values of a document, which can match a condition together. */
+    mayArray(name) {
+        const data = this._indexData.get(name);
+        return !data || data.mayArray;
+    }
+
     /** Whether the indexes have heard of everything, whichever tab has written it. */
     async upToDate() {
         if (this._incomplete) return false;
+        const at = Date.now();
         let result = false;
         await this._collection.database._withConnection(db => {
             const tx = db.transaction('__meta', 'readonly');
             this._readMarks(tx.objectStore('__meta'), (saved, marks, former) => { result = this._matches(saved, marks, former); });
             return _committed(tx);
         });
+        if (result) this.heardAt = at;
         return result;
     }
 
@@ -3700,7 +3715,12 @@ class IndexManager {
         } else {
             let known = old !== _UNKNOWN;
             if (known) for (const key of IndexManager._keysOf(old)) if (!data.remove(key, docId) && inUse) known = false;
-            if (!known) data.removeDocument(docId);
+            if (!known) {
+                inUse = inUse || { ids: () => [docId], held: new Map() };
+                let held = inUse.held.get(data);
+                if (held === undefined) inUse.held.set(data, held = data.keysHolding(new Set(inUse.ids())));
+                for (const key of held.get(docId) || []) data.removeKey(key, docId);
+            }
             for (const key of IndexManager._keysOf(next)) data.insert(key, docId);
             if (next === undefined) data.mayMiss = true;
             else if (Array.isArray(next)) data.mayArray = true;
@@ -3802,7 +3822,7 @@ class IndexManager {
     }
 
     /** Carry out a plan whose write has been committed. */
-    apply(plan) {
+    apply(plan, batch = { ids: () => [plan.docId], held: new Map() }) {
         for (const { name, index, old, next } of plan.changes) {
             if (this._indexes.get(name) !== index) continue; // dropped meanwhile
 
@@ -3817,7 +3837,7 @@ class IndexManager {
             if (old === null && next === undefined && data.mayMiss) continue; // known
 
             try {
-                this._change(index, data, plan.docId, old, next, true);
+                this._change(index, data, plan.docId, old, next, batch);
                 this._dirtyIndexes.add(name);
             } catch (e) {
                 console.warn(`[IndexManager] Updating index '${name}' failed, will rebuild:`, e.message);
@@ -4089,25 +4109,49 @@ class OPFSUtility {
     /**
      * Delete the files that a record lists as its attachments.
      * @param {Array<{path: string}>} attachmentPaths
-     * @param {boolean} [andDirectory] and the directory they are in, if nothing else is
      */
-    async deleteFiles(attachmentPaths, andDirectory = false) {
-        const remove = async path => {
-            try {
+    async deleteFiles(attachmentPaths) {
+        for (const { path } of attachmentPaths) {
+            await OPFSUtility._unlessGone(async () => {
                 const parts = path.split('/').filter(p => p);
                 let dir = await navigator.storage.getDirectory();
                 for (const part of parts.slice(0, -1)) dir = await dir.getDirectoryHandle(part);
                 await dir.removeEntry(parts[parts.length - 1]);
-            } catch (error) {
-                // The latter is about a directory that is not empty
-                if (error.name === 'NotFoundError' || error.name === 'InvalidModificationError') return;
-                console.error(`Failed to delete attachment: ${path}`, error);
+            }, path);
+        }
+    }
+
+    /**
+     * Delete the files of several documents of a collection, and the directory of each document if
+     * nothing else is in it.
+     * @param {Array<{id: string, files: Array<{path: string}>}>} documents
+     */
+    async deleteFilesOf(dbName, collectionName, documents) {
+        const collDir = await OPFSUtility._unlessGone(async () => {
+            const root = await navigator.storage.getDirectory();
+            return (await root.getDirectoryHandle(dbName)).getDirectoryHandle(collectionName);
+        }, `${dbName}/${collectionName}`);
+        if (!collDir) return;
+
+        await _mapLimited(documents, 8, async ({ id, files }) => {
+            const dir = await OPFSUtility._unlessGone(() => collDir.getDirectoryHandle(id), id);
+            if (!dir) return;
+            for (const { path } of files) {
+                await OPFSUtility._unlessGone(() => dir.removeEntry(path.slice(path.lastIndexOf('/') + 1)), path);
             }
-        };
-        for (const { path } of attachmentPaths) await remove(path);
-        if (andDirectory && attachmentPaths.length > 0) {
-            const { path } = attachmentPaths[0];
-            await remove(path.slice(0, path.lastIndexOf('/')));
+            await OPFSUtility._unlessGone(() => collDir.removeEntry(id), id);
+        });
+    }
+
+    /** Never rejects: what was to be deleted may be gone already, or be a directory that is not empty. */
+    static async _unlessGone(task, what) {
+        try {
+            return await task();
+        } catch (error) {
+            if (error.name !== 'NotFoundError' && error.name !== 'InvalidModificationError') {
+                console.error(`Failed to delete attachments of ${what}:`, error);
+            }
+            return null;
         }
     }
 
@@ -4253,6 +4297,13 @@ class DocumentStore {
                 if (records.push(event.target.result) === keys.length) resolve(records);
             };
             for (const key of keys) store.get(key).onsuccess = next;
+        });
+    }
+
+    /** Ids of what has been written since a time, at most `count` of them. */
+    idsSince(time, count) {
+        return this._read((store, resolve) => {
+            store.index('modified').getAllKeys(IDBKeyRange.lowerBound(time), count).onsuccess = event => resolve(event.target.result);
         });
     }
 
@@ -4699,6 +4750,11 @@ class _PersistedMeta {
         this._idb = idb;
     }
 
+    /** Write the serialized form. */
+    _store(db, bytes) {
+        return Database._writeMeta(db, this._metaKey, { bytes });
+    }
+
     /** @abstract Plain object to serialize */
     _toStorable() { return {}; }
 
@@ -4741,7 +4797,7 @@ class _PersistedMeta {
 
         this._persisting = (async () => {
             if (this._idb) {
-                await _withIDB(this._idb, db => Database._writeMeta(db, this._metaKey, { bytes }));
+                await _withIDB(this._idb, db => this._store(db, bytes));
                 if (legacyKey) {
                     _lsRemove(legacyKey);
                     if (this._legacyLsKey === legacyKey) this._legacyLsKey = null;
@@ -4925,6 +4981,28 @@ class DatabaseMetadata extends _PersistedMeta {
         this.totalSizeKB = data.totalSizeKB || 0;
         this.totalLength = data.totalLength || 0;
         this.modifiedAt = data.modifiedAt || Date.now();
+        this._changed = new Map(); // since the last save: name → entry, or null if it was removed
+    }
+
+    /** Other tabs keep entries of their own in this record, so only those are written that this tab has changed. */
+    async _store(db, bytes) {
+        const changed = new Map(this._changed);
+        const tx = db.transaction('__meta', 'readwrite');
+        const store = tx.objectStore('__meta');
+        store.get(this._metaKey).onsuccess = event => {
+            const stored = _metaBytes(event.target.result, this._base64);
+            if (stored) {
+                const merged = new DatabaseMetadata(this.name, this._serializer.deserialize(stored), this._serializer, this._base64);
+                for (const [name, entry] of changed) {
+                    if (entry === null) delete merged.collections[name]; else merged.collections[name] = entry;
+                }
+                merged._recalculate();
+                bytes = this._serializer.serialize(merged._toStorable());
+            }
+            store.put({ _id: this._metaKey, bytes });
+        };
+        await _committed(tx);
+        for (const [name, entry] of changed) if (this._changed.get(name) === entry) this._changed.delete(name);
     }
 
     _toStorable() {
@@ -4961,14 +5039,30 @@ class DatabaseMetadata extends _PersistedMeta {
         return DatabaseMetadata.fromRecord(dbName, record, serializer, base64, idb);
     }
 
+    /**
+     * List collections that are missing from this record although they have documents: before 0.17,
+     * each tab wrote only those it knew.
+     * @param {Array<object>} records of CollectionMetadata
+     */
+    adopt(records) {
+        for (const record of records) {
+            const name = record._id.slice(`collmeta_${this.name}_`.length);
+            if (Object.prototype.hasOwnProperty.call(this.collections, name)) continue;
+            const metadata = CollectionMetadata.fromRecord(name, record, this._serializer, this._base64, this.name, this._idb);
+            if (metadata.length > 0) this.setCollection(metadata);
+        }
+    }
+
     setCollection(collectionMetadata) {
-        this.collections[collectionMetadata.name] = collectionMetadata.getAggregateSnapshot();
+        const entry = this.collections[collectionMetadata.name] = collectionMetadata.getAggregateSnapshot();
+        this._changed.set(collectionMetadata.name, entry);
         this._recalculate();
         this._scheduleSave();
     }
 
     removeCollection(collectionName) {
         delete this.collections[collectionName];
+        this._changed.set(collectionName, null);
         this._recalculate();
         this._scheduleSave();
     }
@@ -6135,14 +6229,17 @@ class Collection {
 
         // Definitions of indexes registered before init(), which applies them
         this._pendingIndexes = [];
+        this._indexDrops = new Set(); // names of indexes that dropIndex() is about to drop
 
         this._active = 0;          // operations under way
         this._whenIdle = null;     // to be called when there are none any more
         this._leaving = null;      // promise of _leave()
+        this._declared = false;    // asked for by name since it was last dropped
 
         // Bumped when a write takes effect. What was read from storage before that must not enter a
         // cache after it.
         this._epoch = 0;
+        this._cacheConfig = { type: 'lru', maxSize: 100, ttl: 60000, enabled: true };
         this._reset();
     }
 
@@ -6151,12 +6248,7 @@ class Collection {
         this._store = new DocumentStore(this.database, this.name);
         this._indexManager = new IndexManager(this);
         this._store.indexManager = this._indexManager;
-        this._cacheStrategy = new CacheStrategy({
-            type: 'lru',
-            maxSize: 100,
-            ttl: 60000,
-            enabled: true
-        });
+        this._cacheStrategy = new CacheStrategy(this._cacheConfig);
 
         // Document-level cache: avoids IDB reads + deserialization for repeated get() calls.
         // Holds decoded documents and, after a write, _PackedDocuments: see _cached().
@@ -6195,6 +6287,7 @@ class Collection {
      */
     async init() {
         while (this._leaving !== null) await this._leaving.catch(() => {});
+        if (this.database._closing) throw this.database._closedError();
         if (!this._initialized) await this._start();
         return this;
     }
@@ -6211,7 +6304,7 @@ class Collection {
 
     async _init() {
         // It may have been dropped, or destroyed, since the caller got hold of it
-        this.database._adoptCollection(this);
+        this.database._adoptCollection(this, true);
 
         // Use the parent Database's consolidated IDB connection
         await this.database._ensureStore(this._storeName);
@@ -6267,7 +6360,10 @@ class Collection {
      * is called later waits for them. So an operation must not call another one.
      */
     async _operate(task) {
-        while (this._leaving !== null) await this._leaving.catch(() => {});
+        const refused = this.database._closing !== null;
+        // Only for the last shutdown before this call: a later one waits for this operation
+        if (this._leaving !== null) await this._leaving.catch(() => {});
+        if (refused) throw this.database._closedError();
         this._active++;
         try {
             if (!this._open) await this._prepare();
@@ -6275,6 +6371,12 @@ class Collection {
         } finally {
             this._ended();
         }
+    }
+
+    /** Like _operate(), but nobody waits for what was begun */
+    async _begin(task) {
+        const [begun] = await this._operate(async () => [task()]);
+        return begun;
     }
 
     async _prepare() {
@@ -6293,12 +6395,14 @@ class Collection {
      * @returns {Promise<void>} rejects if saving or the task failed; everything is shut down all the same
      */
     _leave(flush, task = null) {
+        const listeners = new Set([...this._events.values()].flat());
         const leaving = Promise.resolve(this._leaving).catch(() => {}).then(async () => {
             while (this._active > 0) await new Promise(resolve => { this._whenIdle = resolve; });
             this._whenIdle = null;
             if (this._initPromise) await this._initPromise.catch(() => {});
             try {
                 await this._shutDown(flush);
+                for (const event of [...this._events.keys()]) this._keepListeners(event, l => !listeners.has(l));
                 if (task !== null) await task();
             } finally {
                 this._reset();
@@ -6378,20 +6482,29 @@ class Collection {
 
     async createIndex(fieldPath, options = {}) {
         IndexManager.checkOptions(options);
-        // If not yet initialized, queue the definition — will be applied during init()
-        if (!this._initialized) {
+        if (!this._initialized && this._leaving !== null) await this._leaving.catch(() => {});
+        // If not yet initialized, queue the definition — will be applied during init(), which is
+        // too early if one of that name is still to be dropped
+        const name = options.name || fieldPath;
+        if (!this._initialized && !this._indexDrops.has(name)) {
             if (this.database._closing) throw this.database._closedError();
             this._pendingIndexes.push({ fieldPath, options });
-            return options.name || fieldPath;
+            return name;
         }
         // Not an _operate(): who closes the database need not wait for this
-        await this._ready();
-        return this._indexManager.createIndex(fieldPath, options);
+        return this._begin(() => this._indexManager.createIndex(fieldPath, options));
     }
 
     async dropIndex(indexName) {
-        await this._ready();
-        return this._indexManager.dropIndex(indexName);
+        this._indexDrops.add(indexName);
+        try {
+            await this._operate(() => {
+                this._indexDrops.delete(indexName);
+                return this._indexManager.dropIndex(indexName);
+            });
+        } finally {
+            this._indexDrops.delete(indexName);
+        }
     }
 
     async getIndexes() {
@@ -6399,11 +6512,11 @@ class Collection {
     }
 
     async verifyIndexes() {
-        await this._ready();
-        return this._indexManager.verifyIndexes();
+        return this._begin(() => this._indexManager.verifyIndexes());
     }
 
     configureCacheStrategy(config) {
+        this._cacheConfig = { ...this._cacheConfig, ...config };
         this._cacheStrategy.updateStrategy(config);
     }
 
@@ -6686,7 +6799,8 @@ class Collection {
             }
             return store.write(list, () => {
                 this._outdate();
-                for (const job of list) if (!job.error && !job.later) this._applied(job);
+                const batch = { ids: () => list.map(job => job.id), held: new Map() };
+                for (const job of list) if (!job.error && !job.later) this._applied(job, batch);
                 this.database.metadata.setCollection(this._metadata);
             });
         };
@@ -6755,9 +6869,9 @@ class Collection {
     }
 
     /** Follow up on a job of _modify() that has been committed. */
-    _applied({ id, record, draft }) {
+    _applied({ id, record, draft }, batch) {
         const sizeOf = ({ packedData }) => (packedData ? packedData.byteLength / 1024 : 0);
-        this._indexManager.apply(draft.plan);
+        this._indexManager.apply(draft.plan, batch);
         if (draft.record === _DELETE) {
             this._metadata.removeDocument(id, sizeOf(record));
             this._docCache.delete(id);
@@ -6969,9 +7083,13 @@ class Collection {
      * @param {object} [options]
      * @returns {Promise<string>} Document ID
      */
-    upsert(docId, data, options = {}) {
-        const copy = _copyPlain(data); // which is read when it is known whether the document exists
+    async upsert(docId, data, options = {}) {
+        const copy = this._snapshotOf(data); // which is read when it is known whether the document exists
         return this._operate(() => this._upsert(docId, copy, options));
+    }
+
+    _snapshotOf(data) {
+        return data === null || typeof data !== 'object' ? data : this._deserialize(this._serialize(data));
     }
 
     async _upsert(docId, data, options) {
@@ -7020,10 +7138,10 @@ class Collection {
 
     async _delete(jobs) {
         await this._modify(jobs);
-        for (const { id, record, error } of jobs) {
-            const files = error ? [] : this._ownFiles(id, record._attachments);
-            if (files.length > 0) await this._opfs.deleteFiles(files, true);
-        }
+        const documents = jobs.filter(({ record, error }) => !error && record._attachments && record._attachments.length > 0)
+            .map(({ id, record }) => ({ id, files: this._ownFiles(id, record._attachments) }))
+            .filter(({ files }) => files.length > 0);
+        if (documents.length > 0) await this._opfs.deleteFilesOf(this.database.name, this.name, documents);
     }
 
     /** The files that belong to a document: the entries of an imported one can name those of another. */
@@ -7227,25 +7345,42 @@ class Collection {
         const order = sort !== null ? _compileSort(sort) : near !== null ? _compileNear(near.field, near.cond.$near.coordinates) : null;
 
         const walk = sort !== null && want !== Infinity ? this._sortedIndex(sort, conditions) : null;
-        const { ids, ordered, byId } = await this._candidates(conditions, near, walk);
+        let { ids, ordered, byId, settled } = await this._candidates(conditions, near, walk);
         const total = this._metadata.length;
 
         // In the order of an index, until there are enough
         if (walk !== null && (ids === null || ids.length > Math.max(100, want * 2))) {
             const docs = await this._walk(walk, ids && new Set(ids), matches, order, want, epoch);
             if (docs !== null) return finish(docs, true);
+            if (walk.cond !== undefined) {
+                // Another tab may have written. The range on its own, and what is new since the
+                // indexes last knew of everything, are still less than the collection.
+                ({ ids, ordered, byId, settled } = await this._candidates(conditions, near, null));
+                const news = ids === null ? [] : await this._store.idsSince(this._indexManager.heardAt - 5000, 2000);
+                if (news.length === 2000) {
+                    ids = null;
+                } else if (news.length > 0) {
+                    for (const id of news) this._docCache.delete(id);
+                    ids = Array.from(new Set(ids.concat(news))).sort(_btreeCmp);
+                    settled = [];
+                }
+            }
         }
 
         // One by one, unless that is most of the collection: then reading everything is faster
         if (ids !== null && (ids.length <= 200 || ordered || ids.length < total / 2)) {
             const collector = new _Collector(ordered ? null : order, want);
             const inOrder = ordered ? _orderCheck(order) : _TRUE;
+            const rest = Collection._without(filter, settled);
             let step = order === null || ordered ? Math.min(1000, Math.max(50, want * 2)) : 1000;
             let i = 0;
             for (; i < ids.length; i += step, step = Math.min(1000, step * 2)) {
                 const docs = await this._getMany(ids.slice(i, i + step), byId);
                 if (!inOrder(docs)) break;
-                for (const doc of docs) if (matches(doc) && collector.add(doc)) return finish(collector.docs(), true);
+                // To look for words in long texts again is slow, but another tab may have changed them
+                const check = rest !== null && docs.length > 10 && await this._indexManager.upToDate().catch(() => false) &&
+                    this._epoch === epoch ? rest : matches;
+                for (const doc of docs) if (check(doc) && collector.add(doc)) return finish(collector.docs(), true);
             }
             if (i >= ids.length) return finish(collector.docs(), true);
         }
@@ -7258,6 +7393,13 @@ class Collection {
             for (const doc of docs) if (doc !== null && matches(doc) && collector.add(doc)) return finish(collector.docs(), false);
         }
         return finish(collector.docs(), false);
+    }
+
+    /** What is left to check of a filter when some of its conditions are settled, or null: all of it. */
+    static _without(filter, settled) {
+        const rest = { ...filter };
+        for (const { field, cond } of settled) if (filter[field] === cond) delete rest[field];
+        return Object.keys(rest).length < Object.keys(filter).length ? queryEngine.compile(rest) : null;
     }
 
     /** The conditions on fields that every match has to meet: { field, cond }. */
@@ -7275,8 +7417,9 @@ class Collection {
      * @param {Array<object>} conditions
      * @param {object|null} near the condition that asks for the nearest first
      * @param {object|null} walk an index that takes care of the range on its field later
-     * @returns {Promise<{ids: Array<string>|null, ordered: boolean, byId: boolean}>} ids: null if no
-     *          index helps; ordered: they come nearest first; byId: they are from the filter itself
+     * @returns {Promise<{ids: Array<string>|null, ordered: boolean, byId: boolean, settled: Array<object>}>}
+     *          ids: null if no index helps; ordered: they come nearest first; byId: they are from the
+     *          filter itself; settled: conditions that all of them meet, unless another tab has written
      */
     async _candidates(conditions, near, walk) {
         const indexManager = this._indexManager;
@@ -7299,7 +7442,7 @@ class Collection {
                 if (predicate === null) continue;
                 const { $eq, $in, $search } = predicate;
                 const ordered = condition === near && index.type === 'geo';
-                usable.push({ name, predicate, ordered, rank: ordered ? 1 : $eq !== undefined || $in || $search ? 0 : 2 });
+                usable.push({ name, predicate, ordered, condition, rank: ordered ? 1 : $eq !== undefined || $in || $search ? 0 : 2 });
                 break;
             }
         }
@@ -7309,12 +7452,14 @@ class Collection {
         let ids = null;
         let sequence = null;
         let byId = true;
+        const settled = [];
         for (const u of usable) {
             if (ids !== null && ids.length <= 20 && u.rank === 2) break;
             const found = u.ids || await indexManager.query(u.name, u.predicate).catch(() => null);
             if (found === null) continue;
             if (!u.ids) byId = false;
             if (u.ordered) sequence = found;
+            if (u.predicate && u.predicate.$search && Object.keys(u.condition.cond).length === 1 && !indexManager.mayArray(u.name)) settled.push(u.condition);
             if (ids === null) {
                 ids = found;
             } else {
@@ -7334,7 +7479,7 @@ class Collection {
                 ids.length = n;
             }
         }
-        return { ids, ordered: sequence !== null, byId };
+        return { ids, ordered: sequence !== null, byId, settled };
     }
 
     /** An index that has the documents in the requested order, and the condition it can apply on the way. */
@@ -7484,12 +7629,16 @@ class Collection {
 
     on(event, callback) {
         if (!this._events.has(event)) this._events.set(event, []);
-        this._events.get(event).push(callback);
+        this._events.get(event).push({ callback }); // an object for each: see _leave()
     }
 
     off(event, callback) {
         if (!this._events.has(event)) return;
-        const listeners = this._events.get(event).filter(cb => cb !== callback);
+        this._keepListeners(event, l => l.callback !== callback);
+    }
+
+    _keepListeners(event, test) {
+        const listeners = this._events.get(event).filter(test);
         if (listeners.length > 0) this._events.set(event, listeners); else this._events.delete(event);
     }
 
@@ -7500,7 +7649,7 @@ class Collection {
         // A listener can wait for close() or the like, which would wait for this operation
         this._ended();
         try {
-            for (const callback of listeners) {
+            for (const { callback } of listeners) {
                 if (afterCommit) {
                     // The write is already committed: a failing observer must not
                     // make the caller believe it wasn't.
@@ -7514,10 +7663,12 @@ class Collection {
                 }
             }
         } finally {
-            while (this._leaving !== null) await this._leaving.catch(() => {});
+            if (this._leaving !== null) await this._leaving.catch(() => {});
             this._active++;
         }
-        if (!afterCommit && !this._open) await this._prepare();
+        if (afterCommit || this._open) return;
+        if (this.database._closing) throw this.database._closedError();
+        await this._prepare();
     }
 
     // ---- Lifecycle ----
@@ -7599,7 +7750,6 @@ class Collection {
             await indexManager.destroy(flush);
             this._cacheStrategy.destroy();
             this._docCache.clear();
-            this._events.clear();
         }
     }
 }
@@ -7644,6 +7794,7 @@ class Database {
         this._initPromise = null;
         this._predecessor = options.predecessor || null; // promise: what init() has to wait for
         this._closing = null;      // promise of close()
+        this._clearing = null;     // promise of clearAll()
         this._closed = false;
         this._deleted = false;     // by another tab
         this._identity = null;     // tells the database from a later one with the same name
@@ -7993,12 +8144,13 @@ class Database {
             }
 
             // One transaction for every database-level record
-            const [dbmetaRecord, settingsRecord, quickRecord, encRecord, identity] = await this._withConnection(db => Database._metaRead(db, [
+            const [dbmetaRecord, settingsRecord, quickRecord, encRecord, identity, collRecords] = await this._withConnection(db => Database._metaRead(db, [
                 { key: `dbmeta_${this.name}` },
                 { key: `settings_${this.name}` },
                 { key: `quickstore_${this.name}` },
                 { key: `encmeta_${this.name}` },
-                { key: this._identityKey }
+                { key: this._identityKey },
+                { range: [`collmeta_${this.name}_`, `collmeta_${this.name}_\uffff`] }
             ]));
             this._identity = (identity || await this._identify()).identity;
 
@@ -8010,6 +8162,7 @@ class Database {
             }
 
             this._metadata = DatabaseMetadata.fromRecord(this.name, dbmetaRecord, this._serializer, this._base64, this._connect);
+            this._metadata.adopt(collRecords);
             this._settings = Settings.fromRecord(this.name, settingsRecord, this._serializer, this._base64, this._connect);
             this._quickStore = new QuickStore(this.name, this._serializer, this._base64, this._connect);
             this._quickStore.hydrate(quickRecord);
@@ -8117,28 +8270,6 @@ class Database {
         return Database._writeMetaMany(db, [{ ...data, _id: key }]);
     }
 
-    /** Delete one __meta record. */
-    static _deleteMeta(db, key) {
-        return Database._deleteMetaRange(db, key, key);
-    }
-
-    /** Delete every __meta record whose key lies in [lower, upper]. */
-    static _deleteMetaRange(db, lower, upper) {
-        return new Promise((resolve, reject) => {
-            if (!db || !db.objectStoreNames.contains('__meta')) return resolve();
-            let tx;
-            try {
-                tx = db.transaction('__meta', 'readwrite');
-                tx.objectStore('__meta').delete(IDBKeyRange.bound(lower, upper));
-            } catch (e) {
-                return reject(new LacertaDBError('Metadata delete failed', 'META_WRITE_FAILED', e));
-            }
-            tx.oncomplete = () => resolve();
-            tx.onerror = () => reject(new LacertaDBError('Metadata delete failed', 'META_WRITE_FAILED', tx.error));
-            tx.onabort = () => reject(new LacertaDBError('Metadata delete aborted', 'META_WRITE_ABORTED', tx.error));
-        });
-    }
-
     // ---- Encryption ----
 
     /**
@@ -8239,7 +8370,11 @@ class Database {
 
     /** @private Create the in-memory handle and catalogue entry (no init, no IDB) */
     _registerCollection(name) {
-        return this._adoptCollection(this._handles.get(name) || new Collection(name, this));
+        const collection = this._handles.get(name) || new Collection(name, this);
+        this._adoptCollection(collection);
+        collection._declared = true;
+        if (!this._metadata.collections[name]) this._listCollection(name);
+        return collection;
     }
 
     /**
@@ -8247,21 +8382,24 @@ class Database {
      * still hold on to it after it was dropped: it becomes part of the database again when it is used.
      * @private
      */
-    _adoptCollection(collection) {
-        if (this._closing) throw this._closedError();
+    _adoptCollection(collection, admitted = false) {
+        if (admitted ? this._closed : this._closing) throw this._closedError();
         const { name } = collection;
         this._handles.set(name, collection);
         this._collections.set(name, collection);
-        if (!this._metadata.collections[name]) {
-            this._metadata.setCollection(new CollectionMetadata(
-                name, {}, this._serializer, this._base64, this.name, this._connect
-            ));
-        }
         return collection;
     }
 
+    /** @private An entry without documents in the catalogue. The first write makes one, too. */
+    _listCollection(name) {
+        this._metadata.setCollection(new CollectionMetadata(
+            name, {}, this._serializer, this._base64, this.name, this._connect
+        ));
+    }
+
     async createCollection(name, options) {
-        if (this._collections.has(name)) {
+        const existing = this._collections.get(name);
+        if (existing && existing._declared) {
             throw new LacertaDBError(`Collection '${name}' already exists.`, 'COLLECTION_EXISTS');
         }
 
@@ -8281,9 +8419,9 @@ class Database {
      */
     async getCollection(name) {
         let collection = this._collections.get(name);
-        if (!collection) {
+        if (!collection || !collection._declared) {
             if (this._closing) throw this._closedError();
-            if (!this._metadata.collections[name]) {
+            if (!this._metadata.collections[name] || (collection && collection._leaving !== null)) {
                 throw new LacertaDBError(`Collection '${name}' not found.`, 'COLLECTION_NOT_FOUND');
             }
             collection = this._registerCollection(name);
@@ -8299,9 +8437,8 @@ class Database {
      * @returns {Collection}
      */
     ensureCollection(name) {
-        if (this._collections.has(name)) {
-            return this._collections.get(name);
-        }
+        const existing = this._collections.get(name);
+        if (existing && existing._declared) return existing;
         const collection = this._registerCollection(name);
         // Mark store as known — persisted so a warm start creates all stores in one shot
         if (!this._knownStores.has(name)) {
@@ -8313,10 +8450,15 @@ class Database {
 
     async dropCollection(name) {
         if (this._closing) throw this._closedError();
+        return this._dropCollection(name);
+    }
+
+    async _dropCollection(name) {
         // By way of the Collection, even if there was none so far: its users have to wait for this
         const collection = this._handles.get(name) || new Collection(name, this);
         this._handles.set(name, collection);
         collection._pendingIndexes = [];
+        collection._declared = false;
         await collection._leave(false, () => this._eraseCollection(name));
 
         const legacy = await this._openLegacy(name).catch(() => null);
@@ -8348,6 +8490,10 @@ class Database {
         _lsRemove(`lacertadb_${this.name}_${name}_collmeta`);
         _lsRemove(`lacertadb_${this.name}_${name}_indexes`);
 
+        if (this._handles.get(name)._declared) { // since this was called
+            this._listCollection(name);
+            return;
+        }
         this._metadata.removeCollection(name);
         this._collections.delete(name);
     }
@@ -8537,13 +8683,33 @@ class Database {
         };
     }
 
+    /** What is called later does not get cleared, and close() waits for this. */
     async clearAll() {
-        // Not all of them need to have been used since the database was opened
-        const stores = Array.from((await this._ensureOpen()).objectStoreNames).filter(name => name !== '__meta');
-        const names = new Set([...stores, ...this.listCollections(), ...this._collections.keys()]);
-        await Promise.all(Array.from(names, name => this.dropCollection(name)));
-        await this._metadata.flush();
-        await this._quickStore.clear();
+        if (this._closing) throw this._closedError();
+        const clearing = this._clearAll(this._clearing);
+        this._clearing = clearing;
+        try {
+            await clearing;
+        } finally {
+            if (this._clearing === clearing) this._clearing = null;
+        }
+    }
+
+    async _clearAll(previous) {
+        const dropped = new Set([...this._knownStores, ...this.listCollections(), ...this._collections.keys()]);
+        const drops = Array.from(dropped, name => this._dropCollection(name));
+        const quick = this._quickStore.clear();
+        quick.catch(() => {});
+        const others = (async () => {
+            // Another tab may have created some
+            for (const name of (await this._ensureOpen()).objectStoreNames) {
+                if (name !== '__meta' && !dropped.has(name) && !this._handles.has(name)) await this._dropCollection(name);
+            }
+        })();
+        const outcomes = await Promise.allSettled([...drops, others, previous]);
+        const failed = outcomes.slice(0, -1).find(o => o.status === 'rejected');
+        if (failed) throw failed.reason;
+        await Promise.all([this._metadata.flush(), quick]);
     }
 
     /**
@@ -8587,7 +8753,7 @@ class Database {
         if (this._quickStore) this._quickStore.seal();
         const leaving = Array.from(this._handles.values(), collection => collection._leave(flush));
         try {
-            if (flush) await this._save(leaving);
+            if (flush) await this._save([...leaving, this._clearing]);
         } finally {
             this._closed = true;
             await Promise.allSettled(leaving);
@@ -8717,13 +8883,9 @@ class LacertaDB {
         // Their localStorage keys begin with the same characters
         const others = (await this.listDatabases()).filter(other => other.startsWith(`${name}_`)).map(other => `lacertadb_${other}_`);
 
-        ['metadata', 'settings', 'version', 'encryption', 'idb_version', 'idb_stores', 'consolidated'].forEach(suffix => {
+        ['metadata', 'settings', 'version', 'encryption', 'idb_version', 'idb_stores', 'consolidated', 'quickstore_index'].forEach(suffix => {
             _lsRemove(`lacertadb_${name}_${suffix}`);
         });
-
-        // Clean up legacy quickstore localStorage keys
-        const quickStore = new QuickStore(name, this._serializer, this._base64);
-        await quickStore.clear();
 
         // Clean up all collection-level localStorage keys
         if (typeof localStorage !== 'undefined') {

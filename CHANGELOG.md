@@ -4,7 +4,7 @@
 
 Faster, on [TurboSerial 0.6.0](https://www.npmjs.com/package/@pixagram/turboserial). Databases written by 0.15 and 0.16 open unchanged, and 0.16.0 can still read what this version writes. The first start rebuilds the indexes once, in the background.
 
-Reload tabs that still run an older version when you deploy this one. If such a tab is killed within two seconds of a write, the saved indexes may miss that write.
+Close or reload tabs that still run an older version when you deploy this one. The saved indexes can miss a write of such a tab if it is killed within two seconds, or if it knows none of the collection's indexes. Dropping the index and creating it again repairs that.
 
 ### Faster
 
@@ -16,6 +16,7 @@ Reload tabs that still run an older version when you deploy this one. If such a 
 - B-tree, hash and text indexes are built about 2 to 3 times faster; indexes created together are built in one pass.
 - Results are copied by a purpose-built function instead of `structuredClone()`.
 - Aggregation stages are compiled, and `$match`, `$sort`, `$skip` and `$limit` at the start of a pipeline use indexes.
+- Files of deleted documents are removed several at a time: `batchDelete()` of 200 documents with attachments takes 70 ms instead of 340 ms.
 - Compression handles a buffer in one step rather than through nested streams.
 - Records leave out flags that are not set, and TurboSerial writes repeated strings once.
 
@@ -44,6 +45,7 @@ Reload tabs that still run an older version when you deploy this one. If such a 
 - A duplicate id was reported only after about 300 ms of retries, and could fail writes that ran at the same time.
 - `batchUpdate()` lost all but the last change to a document that was listed twice; `batchDelete()` miscounted.
 - `clearAll()` left the documents of collections that had not been opened.
+- With two tabs open, a collection created in one of them could disappear from `listCollections()`, `getCollection()` and backups. Its documents were still stored: it is listed again when the database is opened.
 - `listDatabases()` and `createBackup()` included databases that do not exist, named `<name>_idb`.
 - `dropDatabase('a')` removed the localStorage copies of `a_b`.
 - An idle TTL cache kept the processor busy.
