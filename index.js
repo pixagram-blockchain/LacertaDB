@@ -4245,6 +4245,8 @@ class DocumentStore {
         this._gets = null;        // single reads of this tick
         this._queue = [];         // writes that wait for a transaction
         this._draining = false;
+        this._packed = `${name}\0packed`; // the store in which a later version keeps the documents
+        this._unpacked = false;   // whether that is there, but empty
         this.indexManager = null; // set by the collection
     }
 
@@ -4252,10 +4254,30 @@ class DocumentStore {
 
     async _connected(task) {
         try {
-            return await this._database._withConnection(task);
+            return await this._database._withConnection(db => {
+                if (!this._unpacked && db.objectStoreNames.contains(this._packed)) {
+                    throw new LacertaDBError(
+                        `Collection '${this._name}' is stored in a format that takes a newer version of LacertaDB`, 'UNSUPPORTED_STORAGE'
+                    );
+                }
+                return task(db);
+            });
         } catch (e) {
             throw _asTransactionError(e);
         }
+    }
+
+    /** Refuse to work next to documents that this version cannot read. They can be dropped. */
+    async checkFormat() {
+        this._unpacked = false;
+        const count = await this._database._withConnection(db => new Promise((resolve, reject) => {
+            if (!db.objectStoreNames.contains(this._packed)) return resolve(null);
+            const request = db.transaction(this._packed).objectStore(this._packed).count();
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+        }));
+        this._unpacked = count === 0;
+        await this._connected(() => {});
     }
 
     // ---- Reads ----
@@ -6308,6 +6330,7 @@ class Collection {
 
         // Use the parent Database's consolidated IDB connection
         await this.database._ensureStore(this._storeName);
+        await this._store.checkFormat();
 
         // One __meta transaction: collection metadata + index definitions + every
         // persisted index blob of this collection.
@@ -6320,14 +6343,6 @@ class Collection {
             { range: IndexManager.markRange(dbName, this.name) },
             { count: IndexManager.formerBlobRange(dbName, this.name) }
         ]));
-
-        // A later version can have stored the documents in a way of its own
-        if (collRecord && collRecord.storage !== undefined) {
-            throw new LacertaDBError(
-                `Collection '${this.name}' is stored as '${collRecord.storage}', which takes a newer version of LacertaDB`,
-                'UNSUPPORTED_STORAGE'
-            );
-        }
 
         this._metadata = CollectionMetadata.fromRecord(
             this.name, collRecord, this._serializer, this._base64, dbName, this.database._connect

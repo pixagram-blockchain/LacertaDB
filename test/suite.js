@@ -1342,10 +1342,13 @@ test('a database written by 0.16.0 opens unchanged', async env => {
 });
 
 test('a collection stored by a later version is left alone, and can be dropped', async () => {
-    const name = uid('db'); let db = await lacerta.getDatabase(name, { collections: ['c', 'c\0packed'] }), c = await db.getCollection('c'); await c.add({ _id: '1' }); await db.close(); db = await lacerta.getDatabase(name);
-    const tx = db._db.transaction(['__meta', 'c\0packed'], 'readwrite'), meta = tx.objectStore('__meta'); meta.put({ ...await request(meta.get(`collmeta_${name}_c`)), storage: 'packed' }); tx.objectStore('c\0packed').put({ _id: 'x', _modified: 1 }); await txDone(tx);
-    await rejects(db.getCollection('c'), 'UNSUPPORTED_STORAGE'); c = db.ensureCollection('c'); await rejects(c.getAll(), 'UNSUPPORTED_STORAGE'); await rejects(c.add({}), 'UNSUPPORTED_STORAGE'); await rejects(db.export(), 'UNSUPPORTED_STORAGE');
-    await db.dropCollection('c'); eq(await request(db._db.transaction('c\0packed').objectStore('c\0packed').count()), 0); await c.add({ _id: '2' }); eq(ids(await c.getAll()), ['2']);
+    const name = uid('db'), db = await lacerta.getDatabase(name), c = await db.createCollection('c'); await c.add({ _id: '1' }); const other = await (await new L.LacertaDB().getDatabase(name)).createCollection('c\0packed'); await other.add({ _id: 'x' }); // the store it would use
+    for (const running of [true, false]) {
+        const l = new L.LacertaDB(), d = running ? db : await l.getDatabase(name), all = d.ensureCollection('c'); await rejects(all.getAll(), 'UNSUPPORTED_STORAGE'); await rejects(all.add({}), 'UNSUPPORTED_STORAGE'); await rejects(all.get('x'), 'UNSUPPORTED_STORAGE'); await rejects(all.update('1', {}), 'UNSUPPORTED_STORAGE');
+        await rejects(d.export(), 'UNSUPPORTED_STORAGE'); if (running) continue; await rejects(d.getCollection('c'), 'UNSUPPORTED_STORAGE');
+        await d.dropCollection('c'); await all.add({ _id: '2' }); eq(ids(await all.getAll()), ['2']); await l.close();
+    }
+    eq(await request(db._db.transaction('c\0packed').objectStore('c\0packed').count()), 0); await other.database.close();
 });
 
 export async function runSuite(library, env = {}) {
