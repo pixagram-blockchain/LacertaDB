@@ -1,0 +1,24 @@
+<!doctype html>
+<!-- Benchmarks of dist/browser.min.js in this browser: npm run build, then serve the repository
+     (python3 -m http.server) and open /bench/. ?library=<url> measures another build, ?only=index,sort some workloads.
+     Uses the databases "bench" and "sec" of its origin and DELETES every LacertaDB database there. -->
+<meta charset="utf-8">
+<title>LacertaDB benchmarks</title>
+<style>body { font: 14px/1.5 system-ui, sans-serif; margin: 2rem } td { padding: 0 2rem 0 0 } td + td { text-align: right; font-variant-numeric: tabular-nums }</style>
+<h1>LacertaDB benchmarks</h1>
+<button>Run (deletes the LacertaDB databases of this origin)</button>
+<table></table>
+<script type="module">
+    import { run } from './workloads.js';
+    const params = new URLSearchParams(location.search), button = document.querySelector('button');
+    button.onclick = async () => {
+        button.disabled = true; button.textContent = 'Running…';
+        await import(params.get('library') || '../dist/browser.min.js');
+        const results = await run(window.LACERTA, { only: params.get('only') ? params.get('only').split(',') : null });
+        for (const [name, value] of Object.entries(results)) {
+            const row = document.querySelector('table').insertRow();
+            row.insertCell().textContent = name; row.insertCell().textContent = name.startsWith('_') ? value : `${value} ms`;
+        }
+        button.textContent = 'Done';
+    };
+</script>
